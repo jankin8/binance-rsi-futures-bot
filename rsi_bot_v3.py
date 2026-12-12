@@ -30,8 +30,10 @@
 ║   · Telegram 推送（Markdown 失败自动降级纯文本）                        ║
 ║   · 文件日志 rsi_bot_v3.log（含挂单失败的币安返回真因）                  ║
 ║   · 24 小时心跳播报（含 BTC/ETH/DOGE 三仓状态）                         ║
-║   · 签名请求统一重试（3次），失败原因落盘                               ║
-║   · 精度启动时从交易所自动拉取                                           ║
+║   · 签名请求重试+退避（5xx/429/418 分级处理），失败原因落盘               ║
+║   · 服务器时间同步（启动+每小时，-1021 自动校时重试）                       ║
+║   · 启动配置校验（密钥/参数不合理直接说清并退出）                           ║
+║   · 精度启动时从交易所自动拉取；日志自动轮转（5MB×3）                      ║
 ╚══════════════════════════════════════════════════════════════════════╝
 
 依赖安装：pip install requests pandas
@@ -45,6 +47,7 @@ import math
 import os
 import time
 from datetime import datetime, timedelta, timezone
+from logging.handlers import RotatingFileHandler
 from urllib.parse import urlencode
 
 import pandas as pd
@@ -158,11 +161,14 @@ HEARTBEAT_HOURS  = 24             # 心跳间隔（小时）
 # ══════════════════════════════════════════════════════════════════════
 #  📝 日志
 # ══════════════════════════════════════════════════════════════════════
+_log_handler = RotatingFileHandler(
+    "rsi_bot_v3.log", maxBytes=5 * 1024 * 1024, backupCount=3,
+    encoding="utf-8", delay=True,
+)
 logging.basicConfig(
-    filename="rsi_bot_v3.log",
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s",
-    encoding="utf-8",
+    handlers=[_log_handler],
 )
 logger = logging.getLogger(__name__)
 
@@ -210,43 +216,141 @@ def _sign(params: dict) -> str:
     ).hexdigest()
 
 
-def signed_request(method: str, endpoint: str, params: dict = None, quiet=False) -> dict | None:
-    """带签名 + 3次重试的统一请求入口。
+# ══════════════════════════════════════════════════════════════════════
+#  🕐 服务器时间同步（防 -1021 时间戳超窗拒单）
+# ══════════════════════════════════════════════════════════════════════
+_server_time_offset_ms = 0
 
-    任何非 200 都会把币安返回体（含 code+msg）写进日志并存入 _last_api_error，
-    这样止损/止盈等挂单失败时，事后能从日志直接定位真因，而不是只看到 None。
-    quiet=True 的设置类请求（如重复设杠杆/保证金模式）降级为 INFO，避免刷屏。
+
+def _calc_time_offset(server_ms: int, local_before_ms: int, local_after_ms: int) -> int:
+    """服务器时间与本地时间的偏移（毫秒）。
+
+    用请求发出前/收到后的本地时刻中点近似服务器收到请求的时刻，
+    减小网络往返延迟带来的估算误差。
+    """
+    local_mid = (local_before_ms + local_after_ms) // 2
+    return server_ms - local_mid
+
+
+def sync_server_time() -> bool:
+    """与币安服务器对时，更新 _server_time_offset_ms。失败时保留旧偏移。"""
+    global _server_time_offset_ms
+    try:
+        before = int(time.time() * 1000)
+        r = requests.get(f"{BASE_URL}/fapi/v1/time", timeout=10)
+        after = int(time.time() * 1000)
+        if r.status_code == 200:
+            server_ms = int(r.json()["serverTime"])
+            _server_time_offset_ms = _calc_time_offset(server_ms, before, after)
+            logger.info(f"服务器时间已同步，本地偏移 {_server_time_offset_ms}ms")
+            return True
+        logger.warning(f"服务器时间同步失败：HTTP {r.status_code}")
+    except Exception as e:
+        logger.warning(f"服务器时间同步失败，沿用旧偏移 {_server_time_offset_ms}ms：{e}")
+    return False
+
+
+def _now_ms() -> int:
+    """经服务器偏移校正后的当前毫秒时间戳（签名请求用）。"""
+    return int(time.time() * 1000) + _server_time_offset_ms
+
+
+def _backoff_seconds(status_code: int, attempt: int, retry_after: float | None = None) -> float:
+    """重试前的等待秒数。
+
+    优先尊重服务器的 Retry-After；429（限流）退避更久；418（IP 被封）
+    直接等 60 秒降频，避免继续请求延长封禁；5xx/网络异常指数退避。
+    """
+    if retry_after is not None and retry_after > 0:
+        return min(float(retry_after), 120.0)
+    if status_code == 418:
+        return 60.0
+    if status_code == 429:
+        return min(2.0 * (2 ** attempt), 30.0)
+    return min(1.0 * (2 ** attempt), 8.0)
+
+
+def _retry_after_seconds(resp) -> float | None:
+    raw = resp.headers.get("Retry-After") if resp is not None else None
+    try:
+        return float(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _binance_error_code(resp) -> int | None:
+    try:
+        return int(resp.json().get("code"))
+    except Exception:
+        return None
+
+
+def signed_request(method: str, endpoint: str, params: dict = None, quiet=False) -> dict | None:
+    """带签名 + 重试的统一请求入口。
+
+    - 每次尝试都重新生成 timestamp+signature（旧版在重试前只签一次，
+      多次重试后时间戳会过期）；时间戳经服务器偏移校正，防 -1021。
+    - 5xx/网络异常：指数退避重试；429：按 Retry-After/退避重试；
+      418（IP 被封）：等待 60 秒后放弃本次请求，避免延长封禁。
+    - 4xx 业务拒单：返回体 code+msg 落盘；-1021（时间超窗）先校时再重试一次。
+    - quiet=True 的设置类请求（如重复设杠杆/保证金模式）降级为 INFO，避免刷屏。
     """
     global _last_api_error
-    if params is None:
-        params = {}
-    params["recvWindow"] = RECV_WINDOW
-    params["timestamp"]  = int(time.time() * 1000)
-    params["signature"]  = _sign(params)
+    base_params = dict(params or {})
     headers = {"X-MBX-APIKEY": BINANCE_API_KEY}
-    url     = f"{BASE_URL}{endpoint}"
+    url = f"{BASE_URL}{endpoint}"
+    resynced = False
 
-    for attempt in range(3):
+    for attempt in range(4):
+        p = dict(base_params)
+        p["recvWindow"] = RECV_WINDOW
+        p["timestamp"] = _now_ms()
+        p["signature"] = _sign(p)
         try:
             if method == "GET":
-                r = requests.get(url, params=params, headers=headers, timeout=10)
+                r = requests.get(url, params=p, headers=headers, timeout=10)
             elif method == "DELETE":
-                r = requests.delete(url, params=params, headers=headers, timeout=10)
+                r = requests.delete(url, params=p, headers=headers, timeout=10)
             else:
-                r = requests.post(url, params=params, headers=headers, timeout=10)
+                r = requests.post(url, params=p, headers=headers, timeout=10)
 
             if r.status_code == 200:
                 return r.json()
 
-            # 5xx：服务端临时故障，重试
-            if r.status_code >= 500:
-                _last_api_error = f"HTTP {r.status_code} {r.text[:200]}"
-                logger.warning(f"API 5xx 重试 | {method} {endpoint} | attempt={attempt+1} | {r.text[:200]}")
-                time.sleep(1)
+            _last_api_error = f"HTTP {r.status_code} {r.text[:200]}"
+
+            # 418：IP 被币安临时封禁，继续请求只会延长封禁 —— 等待后放弃本次
+            if r.status_code == 418:
+                wait = _backoff_seconds(418, attempt, _retry_after_seconds(r))
+                logger.error(f"API 418 IP 被限流封禁 | {method} {endpoint} | 等待 {wait:.0f}s 后放弃本次请求")
+                print(f"  [API 418] IP 被限流，等待 {wait:.0f}s")
+                time.sleep(wait)
+                return None
+
+            # 429：触发限流，按 Retry-After/退避后重试
+            if r.status_code == 429:
+                wait = _backoff_seconds(429, attempt, _retry_after_seconds(r))
+                logger.warning(f"API 429 限流重试 | {method} {endpoint} | attempt={attempt+1} | 等待 {wait:.0f}s")
+                if attempt < 3:
+                    time.sleep(wait)
                 continue
 
-            # 4xx：币安业务拒单，返回体里的 code+msg 才是真因 —— 必须落盘
-            _last_api_error = f"HTTP {r.status_code} {r.text[:200]}"
+            # 5xx：服务端临时故障，退避重试
+            if r.status_code >= 500:
+                wait = _backoff_seconds(r.status_code, attempt)
+                logger.warning(f"API 5xx 重试 | {method} {endpoint} | attempt={attempt+1} | {r.text[:200]}")
+                if attempt < 3:
+                    time.sleep(wait)
+                continue
+
+            # -1021：时间戳超出 recvWindow —— 校时后重试一次
+            if _binance_error_code(r) == -1021 and not resynced:
+                resynced = True
+                logger.warning(f"API -1021 时间超窗，校时后重试 | {method} {endpoint}")
+                sync_server_time()
+                continue
+
+            # 其余 4xx：币安业务拒单，返回体里的 code+msg 才是真因 —— 必须落盘
             if quiet:
                 logger.info(f"API {r.status_code}(quiet) | {method} {endpoint} | {r.text[:200]}")
             else:
@@ -255,21 +359,31 @@ def signed_request(method: str, endpoint: str, params: dict = None, quiet=False)
             return None
         except Exception as e:
             _last_api_error = f"EXCEPTION {e}"
+            wait = _backoff_seconds(0, attempt)
             logger.error(f"签名请求异常 | {method} {endpoint} | attempt={attempt+1} | {e}")
             print(f"  [请求异常 attempt={attempt+1}] {e}")
-            time.sleep(1)
+            if attempt < 3:
+                time.sleep(wait)
     return None
 
 
 def public_get(endpoint: str, params: dict = None) -> list | dict | None:
-    """公共无签名行情接口"""
-    try:
-        r = requests.get(f"{BASE_URL}{endpoint}", params=params or {}, timeout=10)
-        if r.status_code == 200:
-            return r.json()
-        print(f"  [公共API {r.status_code}] {r.text[:120]}")
-    except Exception as e:
-        print(f"  [公共API异常] {e}")
+    """公共无签名行情接口（5xx/网络异常时退避重试一次，减少漏轮询）"""
+    for attempt in range(2):
+        try:
+            r = requests.get(f"{BASE_URL}{endpoint}", params=params or {}, timeout=10)
+            if r.status_code == 200:
+                return r.json()
+            if r.status_code >= 500 and attempt == 0:
+                time.sleep(_backoff_seconds(r.status_code, attempt))
+                continue
+            print(f"  [公共API {r.status_code}] {r.text[:120]}")
+            return None
+        except Exception as e:
+            if attempt == 0:
+                time.sleep(_backoff_seconds(0, attempt))
+                continue
+            print(f"  [公共API异常] {e}")
     return None
 
 
@@ -317,6 +431,62 @@ def now_str() -> str:
 
 
 # ══════════════════════════════════════════════════════════════════════
+#  ✅ 启动配置校验（配置有问题时直接说清并退出，不带病运行）
+# ══════════════════════════════════════════════════════════════════════
+def validate_config() -> list[str]:
+    """检查必填密钥与关键参数的合理性，返回问题清单（空=通过）。
+
+    旧版在密钥为空时也会继续启动：每个签名请求都失败、init() 还打印
+    “账户初始化完成”，问题被埋进日志。现在启动即校验，问题一次说清。
+    """
+    problems: list[str] = []
+
+    if not BINANCE_API_KEY:
+        problems.append("BINANCE_API_KEY 未设置（用环境变量或填入代码顶部配置区，见 .env.example）")
+    if not BINANCE_SECRET_KEY:
+        problems.append("BINANCE_SECRET_KEY 未设置（用环境变量或填入代码顶部配置区，见 .env.example）")
+
+    for name, lev in (("BTC_LEVERAGE", BTC_LEVERAGE),
+                      ("ETH_LEVERAGE", ETH_LEVERAGE),
+                      ("DOGE_LEVERAGE", DOGE_LEVERAGE)):
+        if not (1 <= lev <= 125):
+            problems.append(f"{name}={lev} 不在合理范围 1~125")
+
+    if BTC_RSI_BUY >= BTC_RSI_SELL:
+        problems.append(f"BTC_RSI_BUY({BTC_RSI_BUY}) 必须小于 BTC_RSI_SELL({BTC_RSI_SELL})")
+    if ETH_RSI_OVERSELL >= ETH_RSI_OVERBUY:
+        problems.append(f"ETH_RSI_OVERSELL({ETH_RSI_OVERSELL}) 必须小于 ETH_RSI_OVERBUY({ETH_RSI_OVERBUY})")
+    if DOGE_RSI_OS_FAST >= DOGE_RSI_OB_FAST or DOGE_RSI_OS_SLOW >= DOGE_RSI_OB_SLOW:
+        problems.append("DOGE 超卖阈值必须小于超买阈值（快慢周期均是）")
+
+    if BTC_LEVERAGE_MULT <= 0:
+        problems.append(f"BTC_LEVERAGE_MULT={BTC_LEVERAGE_MULT} 必须大于 0")
+    if ETH_TRADE_USDT <= 0:
+        problems.append(f"ETH_TRADE_USDT={ETH_TRADE_USDT} 必须大于 0")
+    if DOGE_ENABLE_TRADE and DOGE_TRADE_USDT <= 0:
+        problems.append(f"DOGE_TRADE_USDT={DOGE_TRADE_USDT} 必须大于 0")
+
+    for name, pct in (("BTC_TAKE_PROFIT_PCT", BTC_TAKE_PROFIT_PCT),
+                      ("BTC_STOP_LOSS_PCT", BTC_STOP_LOSS_PCT),
+                      ("ETH_TAKE_PROFIT_PCT", ETH_TAKE_PROFIT_PCT),
+                      ("DOGE_TAKE_PROFIT_PCT", DOGE_TAKE_PROFIT_PCT)):
+        if not (0 < pct < 1):
+            problems.append(f"{name}={pct} 必须在 (0, 1) 之间（小数，如 0.005=0.5%）")
+
+    for tag, lo, hi in (("ETH", ETH_SL_MIN_PCT, ETH_SL_MAX_PCT),
+                        ("DOGE", DOGE_SL_MIN_PCT, DOGE_SL_MAX_PCT)):
+        if not (0 < lo < hi < 1):
+            problems.append(f"{tag} 止损区间不合理：需 0 < SL_MIN_PCT({lo}) < SL_MAX_PCT({hi}) < 1")
+
+    if POLL_INTERVAL <= 0:
+        problems.append(f"POLL_INTERVAL={POLL_INTERVAL} 必须大于 0")
+    if not (0 < RECV_WINDOW <= 60000):
+        problems.append(f"RECV_WINDOW={RECV_WINDOW} 必须在 1~60000 之间（币安上限 60000）")
+
+    return problems
+
+
+# ══════════════════════════════════════════════════════════════════════
 #  🔧 初始化：精度 & 账户设置
 # ══════════════════════════════════════════════════════════════════════
 def init():
@@ -341,33 +511,39 @@ def init():
     else:
         print("  ⚠️ 无法获取精度，使用默认值")
 
+    # 先与服务器对时，避免本地时钟漂移导致签名请求被 -1021 拒单
+    sync_server_time()
+
     # 单向持仓模式
     signed_request("POST", "/fapi/v1/positionSide/dual",
                    {"dualSidePosition": "false"}, quiet=True)
 
     # BTC 账户设置（杠杆原版漏设，这里补上；不想改可注释掉下一行）
-    signed_request("POST", "/fapi/v1/leverage",
-                   {"symbol": BTC_SYMBOL, "leverage": BTC_LEVERAGE})
+    btc_lev_ok = signed_request("POST", "/fapi/v1/leverage",
+                   {"symbol": BTC_SYMBOL, "leverage": BTC_LEVERAGE}) is not None
     signed_request("POST", "/fapi/v1/marginType",
                    {"symbol": BTC_SYMBOL, "marginType": "CROSSED"}, quiet=True)
     # ETH 账户设置
-    signed_request("POST", "/fapi/v1/leverage",
-                   {"symbol": ETH_SYMBOL, "leverage": ETH_LEVERAGE})
+    eth_lev_ok = signed_request("POST", "/fapi/v1/leverage",
+                   {"symbol": ETH_SYMBOL, "leverage": ETH_LEVERAGE}) is not None
     signed_request("POST", "/fapi/v1/marginType",
                    {"symbol": ETH_SYMBOL, "marginType": "CROSSED"}, quiet=True)
     # DOGE 账户设置（仅交易模式需要）
+    doge_lev_ok = True
     if DOGE_ENABLE_TRADE:
-        signed_request("POST", "/fapi/v1/leverage",
-                       {"symbol": DOGE_SYMBOL, "leverage": DOGE_LEVERAGE})
+        doge_lev_ok = signed_request("POST", "/fapi/v1/leverage",
+                       {"symbol": DOGE_SYMBOL, "leverage": DOGE_LEVERAGE}) is not None
         signed_request("POST", "/fapi/v1/marginType",
                        {"symbol": DOGE_SYMBOL, "marginType": "CROSSED"}, quiet=True)
 
-    print(f"  BTC 杠杆已设置为 {BTC_LEVERAGE}x（名义仍=余额×{BTC_LEVERAGE_MULT}）")
-    print(f"  ETH 杠杆已设置为 {ETH_LEVERAGE}x")
+    print(f"  BTC 杠杆{'已设置为' if btc_lev_ok else '⚠️ 设置失败，仍为账户原值'} {BTC_LEVERAGE}x（名义仍=余额×{BTC_LEVERAGE_MULT}）")
+    print(f"  ETH 杠杆{'已设置为' if eth_lev_ok else '⚠️ 设置失败，仍为账户原值'} {ETH_LEVERAGE}x")
     if DOGE_ENABLE_TRADE:
-        print(f"  DOGE 杠杆已设置为 {DOGE_LEVERAGE}x（交易模式）")
+        print(f"  DOGE 杠杆{'已设置为' if doge_lev_ok else '⚠️ 设置失败，仍为账户原值'} {DOGE_LEVERAGE}x（交易模式）")
     else:
         print("  DOGE 仅预警模式")
+    if not (btc_lev_ok and eth_lev_ok and doge_lev_ok):
+        logger.warning("部分杠杆设置失败，请检查日志中的 API 返回真因（常见：名义金额超档位上限 -4028）")
     print("  账户初始化完成")
 
 
@@ -1349,6 +1525,20 @@ def run():
     print("  原则：指标触发即开仓；止盈/止损挂单失败只告警、不平仓")
     print("=" * 64)
     logger.info("机器人启动")
+
+    problems = validate_config()
+    if problems:
+        for p in problems:
+            print(f"  ❌ 配置问题：{p}")
+            logger.error(f"配置问题：{p}")
+        print("  请修正以上配置后重新启动。")
+        return
+    if ENABLE_TG and (not TG_BOT_TOKEN or not TG_CHAT_ID):
+        # BTC 止损只有 TG 提醒这一条通道，TG 没配好等于没有止损提醒 —— 必须显眼提示
+        print("  ⚠️ ENABLE_TG=True 但 TG_BOT_TOKEN/TG_CHAT_ID 未设置：Telegram 告警将发不出去，"
+              "BTC 止损提醒也收不到。不需要 TG 请把 ENABLE_TG 设为 False（或环境变量 ENABLE_TG=0）。")
+        logger.warning("TG 未配置：告警（含 BTC 止损提醒）将无法送达")
+
     print("  初始化中...")
     init()
 
@@ -1382,6 +1572,7 @@ def run():
     print(startup_msg.replace("*", "").replace("`", ""))
     send_tg(startup_msg)
 
+    last_time_sync = time.time()
     while True:
         try:
             ts = datetime.now().strftime("%H:%M:%S")
@@ -1391,6 +1582,11 @@ def run():
             check_eth()
             check_doge()
             maybe_heartbeat()
+
+            # 每小时与服务器重新对时，抵消本地时钟漂移
+            if time.time() - last_time_sync > 3600:
+                sync_server_time()
+                last_time_sync = time.time()
 
             time.sleep(POLL_INTERVAL)
 

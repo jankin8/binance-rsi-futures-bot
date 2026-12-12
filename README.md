@@ -30,9 +30,11 @@
 
 ### 公共能力
 - Telegram 推送（Markdown 失败自动降级纯文本）
-- 文件日志 `rsi_bot_v3.log`（含挂单失败时币安返回的真实 code+msg）
+- 文件日志 `rsi_bot_v3.log`（含挂单失败时币安返回的真实 code+msg；5MB 自动轮转，保留 3 份）
 - 24 小时心跳播报（三标的持仓状态）
-- 签名请求统一 3 次重试，失败原因落盘
+- 签名请求重试+退避：5xx/网络异常指数退避、429 按 Retry-After 退避、418（IP 被封）等待 60 秒降频，失败原因落盘
+- 服务器时间同步：启动与每小时自动对时，遇 -1021（时间戳超窗）自动校时重试，本地时钟漂移不再导致拒单
+- 启动配置校验：密钥缺失或参数不合理（杠杆/阈值/止损区间等）时直接列出问题并退出，不再带病运行
 - 数量 / 价格精度启动时从交易所自动拉取
 
 ## 快速开始
@@ -50,7 +52,7 @@ python rsi_bot_v3.py
 ```
 rsi_bot_v3.py      # 主程序（单文件，V3.3）
 requirements.txt   # requests, pandas
-tests/             # RSI / ATR / 格式化与持仓判零的单元测试（不连网）
+tests/             # 指标 / 格式化 / 稳健性（时间同步、退避、配置校验、重试）的单元测试（不连网）
 .env.example       # 环境变量模板（不要提交填了真实密钥的文件）
 CHANGELOG.md       # 版本更新记录
 .github/           # CI（语法检查+单元测试）与 Dependabot 配置
@@ -65,7 +67,7 @@ CHANGELOG.md       # 版本更新记录
 ```bash
 python -m unittest discover -s tests -v
 ```
-覆盖 RSI / ATR 计算与数量、价格格式化，不连网、不需要密钥。
+覆盖 RSI / ATR 计算、数量与价格格式化、时间同步偏移、退避策略、启动配置校验与签名请求重试（mock，不连网、不需要密钥）。
 
 ## License
 MIT — 见 [LICENSE](LICENSE)
