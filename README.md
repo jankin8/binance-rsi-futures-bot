@@ -7,6 +7,7 @@
 > - 代码中的名义金额、杠杆（尤其 DOGE 的 $2,000 / 10x）为占位默认值，运行前务必按你的账户余额与风险偏好调整，并先用小额或测试网验证。
 > - BTC 的止损仅为 Telegram 提醒参考价、需人工手动止损；ETH/DOGE 止损挂单失败时仓位会保留且缺少自动保护，请保持对告警的关注。
 > - **绝不要把填了真实 API Key 的文件提交到 GitHub**。建议为 API Key 开启 IP 白名单且不要开启提现权限。
+- 强烈建议先用下方的**模拟模式（dry-run）**试跑几天，确认信号与告警符合预期后再考虑实盘。
 
 ## 策略概览
 
@@ -35,13 +36,28 @@
 - 签名请求重试+退避：5xx/网络异常指数退避、429 按 Retry-After 退避、418（IP 被封）等待 60 秒降频，失败原因落盘
 - 服务器时间同步：启动与每小时自动对时，遇 -1021（时间戳超窗）自动校时重试，本地时钟漂移不再导致拒单
 - 启动配置校验：密钥缺失或参数不合理（杠杆/阈值/止损区间等）时直接列出问题并退出，不再带病运行
+- 模拟模式（dry-run）：真实行情驱动模拟成交，不需要密钥、绝不真实下单（见下方专节）
 - 数量 / 价格精度启动时从交易所自动拉取
+
+## 模拟模式（dry-run，先试跑再实盘）
+
+```bash
+DRY_RUN=1 python rsi_bot_v3.py
+# 可选：DRY_RUN_BALANCE=5000 指定模拟初始资金（默认 $10,000）
+```
+
+- 不需要币安 API 密钥：签名请求在代码层被硬拦截，任何路径都发不出真实请求；行情（K 线、标记价）仍是币安真实数据。
+- 信号、开仓/反手/止盈/止损/冷却全流程照常运行，成交在内存模拟账户里结算：市价单按标记价成交，限价止盈单触价按限价成交，STOP_MARKET 按标记价触发成交；模拟资金随盈亏增减，BTC 仓位按模拟余额计算。
+- Telegram 消息会带 `🧪[模拟]` 前缀，启动横幅与上线消息也会明确标注模拟模式。
+- 近似说明：手续费按市价/止损 0.05%、限价 0.02% 估算；不模拟滑点、资金费与强平，模拟收益会比实盘乐观——它适合验证信号频率、告警与流程，不适合当作收益预期。
 
 ## 快速开始
 
 ```bash
 pip install -r requirements.txt
-# 编辑 rsi_bot_v3.py 顶部的必填配置：BINANCE_API_KEY / BINANCE_SECRET_KEY / TG_BOT_TOKEN / TG_CHAT_ID
+# 先模拟试跑（不需要密钥，绝不真实下单）：
+DRY_RUN=1 python rsi_bot_v3.py
+# 实盘：编辑 rsi_bot_v3.py 顶部的必填配置：BINANCE_API_KEY / BINANCE_SECRET_KEY / TG_BOT_TOKEN / TG_CHAT_ID
 python rsi_bot_v3.py
 ```
 
@@ -60,14 +76,14 @@ CHANGELOG.md       # 版本更新记录
 
 ## 环境变量（推荐）
 不想把密钥写进代码文件时，可以用环境变量（见 `.env.example`）：
-`BINANCE_API_KEY`、`BINANCE_SECRET_KEY`、`TG_BOT_TOKEN`、`TG_CHAT_ID`、`ENABLE_TG`。
+`BINANCE_API_KEY`、`BINANCE_SECRET_KEY`、`TG_BOT_TOKEN`、`TG_CHAT_ID`、`ENABLE_TG`、`DRY_RUN`、`DRY_RUN_BALANCE`。
 环境变量优先于代码顶部的同名配置，两种方式选其一即可。
 
 ## 测试
 ```bash
 python -m unittest discover -s tests -v
 ```
-覆盖 RSI / ATR 计算、数量与价格格式化、时间同步偏移、退避策略、启动配置校验与签名请求重试（mock，不连网、不需要密钥）。
+覆盖 RSI / ATR 计算、数量与价格格式化、时间同步偏移、退避策略、启动配置校验、签名请求重试与模拟模式成交数学（mock，不连网、不需要密钥）。
 
 ## License
 MIT — 见 [LICENSE](LICENSE)

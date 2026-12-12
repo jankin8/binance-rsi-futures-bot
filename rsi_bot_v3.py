@@ -33,11 +33,13 @@
 ║   · 签名请求重试+退避（5xx/429/418 分级处理），失败原因落盘               ║
 ║   · 服务器时间同步（启动+每小时，-1021 自动校时重试）                       ║
 ║   · 启动配置校验（密钥/参数不合理直接说清并退出）                           ║
+║   · 模拟模式 dry-run（DRY_RUN=1：真实行情+模拟成交，签名请求硬拦截）       ║
 ║   · 精度启动时从交易所自动拉取；日志自动轮转（5MB×3）                      ║
 ╚══════════════════════════════════════════════════════════════════════╝
 
 依赖安装：pip install requests pandas
 运行方式：python rsi_bot_v3.py
+模拟试跑：DRY_RUN=1 python rsi_bot_v3.py（不需要密钥，绝不真实下单）
 """
 
 import hashlib
@@ -71,6 +73,20 @@ TG_BOT_TOKEN       = os.environ.get("TG_BOT_TOKEN", TG_BOT_TOKEN)
 TG_CHAT_ID         = os.environ.get("TG_CHAT_ID", TG_CHAT_ID)
 if os.environ.get("ENABLE_TG") is not None:
     ENABLE_TG = os.environ["ENABLE_TG"].lower() not in ("0", "false", "no")
+
+# 🧪 模拟模式（dry-run）：True = 真实行情驱动模拟成交，绝不真实下单
+#    · 不需要币安密钥；签名请求被硬拦截，任何路径都发不出真实请求
+#    · 模拟资金从 DRY_RUN_BALANCE 起步，随模拟盈亏增减（BTC 仓位按模拟余额算）
+#    · 手续费按市价/止损 0.05%、限价 0.02% 近似；不含资金费与强平，结果偏乐观
+DRY_RUN         = False
+DRY_RUN_BALANCE = 10_000.0
+if os.environ.get("DRY_RUN") is not None:
+    DRY_RUN = os.environ["DRY_RUN"].lower() in ("1", "true", "yes")
+if os.environ.get("DRY_RUN_BALANCE"):
+    try:
+        DRY_RUN_BALANCE = float(os.environ["DRY_RUN_BALANCE"])
+    except ValueError:
+        pass
 
 # ══════════════════════════════════════════════════════════════════════
 #  📈 BTC 交易参数
@@ -177,6 +193,8 @@ logger = logging.getLogger(__name__)
 #  📡 Telegram（Markdown 失败自动降级纯文本）
 # ══════════════════════════════════════════════════════════════════════
 def send_tg(msg: str):
+    if DRY_RUN:
+        msg = "🧪[模拟] " + msg
     if not ENABLE_TG or not TG_BOT_TOKEN:
         return
     url     = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
@@ -296,6 +314,11 @@ def signed_request(method: str, endpoint: str, params: dict = None, quiet=False)
     - quiet=True 的设置类请求（如重复设杠杆/保证金模式）降级为 INFO，避免刷屏。
     """
     global _last_api_error
+    if DRY_RUN:
+        # 模拟模式的最后一道防线：任何签名请求都不许发往真实账户
+        _last_api_error = "DRY_RUN: 签名请求已被模拟模式拦截"
+        logger.error(f"[模拟] 拦截签名请求 | {method} {endpoint}")
+        return None
     base_params = dict(params or {})
     headers = {"X-MBX-APIKEY": BINANCE_API_KEY}
     url = f"{BASE_URL}{endpoint}"
@@ -441,10 +464,13 @@ def validate_config() -> list[str]:
     """
     problems: list[str] = []
 
-    if not BINANCE_API_KEY:
+    # 模拟模式不发签名请求，不需要币安密钥
+    if not DRY_RUN and not BINANCE_API_KEY:
         problems.append("BINANCE_API_KEY 未设置（用环境变量或填入代码顶部配置区，见 .env.example）")
-    if not BINANCE_SECRET_KEY:
+    if not DRY_RUN and not BINANCE_SECRET_KEY:
         problems.append("BINANCE_SECRET_KEY 未设置（用环境变量或填入代码顶部配置区，见 .env.example）")
+    if DRY_RUN and DRY_RUN_BALANCE <= 0:
+        problems.append(f"DRY_RUN_BALANCE={DRY_RUN_BALANCE} 必须大于 0")
 
     for name, lev in (("BTC_LEVERAGE", BTC_LEVERAGE),
                       ("ETH_LEVERAGE", ETH_LEVERAGE),
@@ -513,6 +539,12 @@ def init():
 
     # 先与服务器对时，避免本地时钟漂移导致签名请求被 -1021 拒单
     sync_server_time()
+
+    if DRY_RUN:
+        _sim_reset(DRY_RUN_BALANCE)
+        print(f"  🧪 模拟模式：跳过账户设置，模拟资金 ${DRY_RUN_BALANCE:,.0f}，不会真实下单")
+        print("  模拟初始化完成")
+        return
 
     # 单向持仓模式
     signed_request("POST", "/fapi/v1/positionSide/dual",
@@ -619,9 +651,191 @@ def get_mark_price(symbol: str) -> float | None:
 
 
 # ══════════════════════════════════════════════════════════════════════
+#  🧪 模拟交易所（dry-run 专用：内存持仓/挂单/资金，真实行情驱动成交）
+#  · 市价单按标记价立即成交；限价止盈单价格触及时按限价成交；
+#    STOP_MARKET 按标记价触发、按标记价成交（近似，不含滑点）
+#  · 手续费：市价/止损 0.05%、限价 0.02%（近似）；不模拟资金费与强平，
+#    模拟结果会比实盘乐观，仅用于验证信号与流程
+#  · DRY_RUN 时 signed_request 被硬拦截，任何路径都发不出真实请求
+# ══════════════════════════════════════════════════════════════════════
+SIM_TAKER_FEE_RATE = 0.0005
+SIM_MAKER_FEE_RATE = 0.0002
+
+_sim_balance: float = 0.0
+_sim_positions: dict[str, dict] = {}   # symbol -> {"qty": 带符号数量, "entry": 开仓均价}
+_sim_orders: dict[int, dict] = {}      # orderId -> 订单 dict
+_sim_next_order_id: int = 900_000_000
+_sim_last_mark: dict[str, float] = {}
+
+
+def _sim_reset(balance: float):
+    """重置模拟账户（启动与测试用）。"""
+    global _sim_balance, _sim_positions, _sim_orders, _sim_next_order_id, _sim_last_mark
+    _sim_balance = float(balance)
+    _sim_positions = {}
+    _sim_orders = {}
+    _sim_next_order_id = 900_000_000
+    _sim_last_mark = {}
+
+
+def _sim_new_order(symbol: str, side: str, otype: str, qty: float,
+                   price: float = 0.0, stop_price: float = 0.0,
+                   close_position: bool = False) -> dict:
+    global _sim_next_order_id
+    _sim_next_order_id += 1
+    order = {
+        "orderId": _sim_next_order_id, "symbol": symbol, "side": side,
+        "type": otype, "origQty": float(qty), "price": float(price),
+        "stopPrice": float(stop_price), "closePosition": close_position,
+        "status": "NEW", "avgPrice": 0.0, "executedQty": 0.0,
+    }
+    _sim_orders[order["orderId"]] = order
+    return order
+
+
+def _sim_apply_fill(symbol: str, side: str, qty: float, price: float,
+                    fee_rate: float) -> float:
+    """把一笔成交作用到模拟持仓与资金，返回已实现盈亏（不含手续费）。
+
+    qty 为正数数量，side 决定方向。加仓按加权均价更新开仓价；
+    减仓/平仓按开仓价结算已实现盈亏；反手余量以成交价为新开仓价。
+    仓位归零后，其余挂单失去意义，自动撤销（与币安 reduceOnly 行为一致）。
+    """
+    global _sim_balance
+    pos = _sim_positions.setdefault(symbol, {"qty": 0.0, "entry": 0.0})
+    delta = qty if side == "BUY" else -qty
+    q, entry = pos["qty"], pos["entry"]
+    realized = 0.0
+    if q == 0 or (delta > 0) == (q > 0):
+        new_abs = abs(q) + abs(delta)
+        pos["entry"] = (abs(q) * entry + abs(delta) * price) / new_abs if new_abs else 0.0
+        pos["qty"] = q + delta
+    else:
+        closing = min(abs(q), abs(delta))
+        realized = closing * (price - entry) * (1 if q > 0 else -1)
+        pos["qty"] = q + delta
+        if pos["qty"] == 0:
+            pos["entry"] = 0.0
+        elif (pos["qty"] > 0) != (q > 0):
+            pos["entry"] = price  # 反手余量以成交价开新仓
+    _sim_balance += realized - abs(delta) * price * fee_rate
+    if pos["qty"] == 0:
+        for o in _sim_orders.values():
+            if o["symbol"] == symbol and o["status"] == "NEW":
+                o["status"] = "CANCELED"
+    return realized
+
+
+def _sim_evaluate_orders(symbol: str, mark_price: float):
+    """按标记价检查模拟挂单是否触发成交（限价止盈 / STOP_MARKET 止损）。
+
+    本机器人的挂单都是减仓方向（reduceOnly/closePosition）：方向与持仓
+    不匹配的挂单直接撤销，绝不让它变成加仓单。
+    """
+    for order in list(_sim_orders.values()):
+        if order["symbol"] != symbol or order["status"] != "NEW":
+            continue
+        pos = _sim_positions.get(symbol, {"qty": 0.0})
+        side = order["side"]
+        reducing = (side == "SELL" and pos["qty"] > 0) or (side == "BUY" and pos["qty"] < 0)
+        if not reducing:
+            order["status"] = "CANCELED"
+            continue
+        if order["type"] == "LIMIT":
+            hit = mark_price >= order["price"] if side == "SELL" else mark_price <= order["price"]
+            if hit:
+                qty = min(order["origQty"], abs(pos["qty"]))
+                order["status"] = "FILLED"
+                order["avgPrice"] = order["price"]
+                order["executedQty"] = qty
+                _sim_apply_fill(symbol, side, qty, order["price"], SIM_MAKER_FEE_RATE)
+                logger.info(f"[模拟] {symbol} 限价单成交 | {side} {qty} @ {order['price']}")
+        elif order["type"] == "STOP_MARKET":
+            hit = mark_price <= order["stopPrice"] if side == "SELL" else mark_price >= order["stopPrice"]
+            if hit:
+                qty = abs(pos["qty"]) if order["closePosition"] else min(order["origQty"], abs(pos["qty"]))
+                order["status"] = "FILLED"
+                order["avgPrice"] = mark_price
+                order["executedQty"] = qty
+                _sim_apply_fill(symbol, side, qty, mark_price, SIM_TAKER_FEE_RATE)
+                logger.info(f"[模拟] {symbol} 止损触发成交 | {side} {qty} @ {mark_price}")
+
+
+def _sim_mark(symbol: str) -> float | None:
+    """取标记价并缓存；取不到时回退到上次标记价（避免误判持仓归零）。"""
+    price = get_mark_price(symbol)
+    if price:
+        _sim_last_mark[symbol] = price
+        return price
+    return _sim_last_mark.get(symbol)
+
+
+def _sim_get_position(symbol: str) -> tuple[float, float, float]:
+    mark = _sim_mark(symbol)
+    if mark:
+        _sim_evaluate_orders(symbol, mark)
+    pos = _sim_positions.get(symbol, {"qty": 0.0, "entry": 0.0})
+    upnl = pos["qty"] * (mark - pos["entry"]) if mark and pos["qty"] else 0.0
+    return pos["qty"], pos["entry"], upnl
+
+
+def _sim_place_market(symbol: str, side: str, qty_str: str,
+                      reduce_only: bool = False) -> dict | None:
+    mark = _sim_mark(symbol)
+    qty = float(qty_str)
+    if not mark or qty <= 0:
+        logger.warning(f"[模拟] 市价单失败（无标记价或数量为0）| {symbol} {side} {qty_str}")
+        return None
+    if reduce_only:
+        pos_qty = _sim_positions.get(symbol, {"qty": 0.0})["qty"]
+        qty = min(qty, abs(pos_qty))
+        if qty <= 0:
+            return None
+    order = _sim_new_order(symbol, side, "MARKET", qty)
+    order["status"] = "FILLED"
+    order["avgPrice"] = mark
+    order["executedQty"] = qty
+    _sim_apply_fill(symbol, side, qty, mark, SIM_TAKER_FEE_RATE)
+    logger.info(f"[模拟] 市价单成交 | {symbol} {side} {qty} @ {mark}")
+    return {"orderId": order["orderId"], "status": "FILLED",
+            "avgPrice": str(mark), "executedQty": str(qty)}
+
+
+def _sim_place_limit(symbol: str, side: str, qty_str: str, price_str: str) -> dict | None:
+    order = _sim_new_order(symbol, side, "LIMIT", float(qty_str), price=float(price_str))
+    logger.info(f"[模拟] 限价单已挂 | {symbol} {side} {qty_str} @ {price_str}")
+    return {"orderId": order["orderId"], "status": "NEW"}
+
+
+def _sim_place_stop(symbol: str, side: str, qty_str: str, stop_price_str: str,
+                    close_position: bool = False) -> dict | None:
+    order = _sim_new_order(symbol, side, "STOP_MARKET", float(qty_str or 0),
+                           stop_price=float(stop_price_str),
+                           close_position=close_position)
+    logger.info(f"[模拟] 止损单已挂 | {symbol} {side} 触发价 {stop_price_str}")
+    return {"orderId": order["orderId"], "status": "NEW"}
+
+
+def _sim_open_orders(symbol: str) -> list[dict]:
+    mark = _sim_mark(symbol)
+    if mark:
+        _sim_evaluate_orders(symbol, mark)
+    return [dict(o) for o in _sim_orders.values()
+            if o["symbol"] == symbol and o["status"] == "NEW"]
+
+
+def _sim_cancel_all(symbol: str):
+    for o in _sim_orders.values():
+        if o["symbol"] == symbol and o["status"] == "NEW":
+            o["status"] = "CANCELED"
+
+
+# ══════════════════════════════════════════════════════════════════════
 #  💰 账户 & 持仓查询
 # ══════════════════════════════════════════════════════════════════════
 def get_usdt_balance() -> float:
+    if DRY_RUN:
+        return _sim_balance
     data = signed_request("GET", "/fapi/v2/balance", quiet=True)
     if data:
         for a in data:
@@ -632,6 +846,8 @@ def get_usdt_balance() -> float:
 
 def get_position(symbol: str) -> tuple[float, float, float]:
     """返回 (positionAmt, entryPrice, unrealizedPnl)"""
+    if DRY_RUN:
+        return _sim_get_position(symbol)
     data = signed_request("GET", "/fapi/v2/positionRisk",
                           {"symbol": symbol}, quiet=True)
     if data:
@@ -645,6 +861,9 @@ def get_position(symbol: str) -> tuple[float, float, float]:
 
 def get_fill_price(symbol: str, order_id: int) -> float:
     """查询成交均价"""
+    if DRY_RUN:
+        order = _sim_orders.get(order_id)
+        return float(order["avgPrice"]) if order else 0.0
     res = signed_request("GET", "/fapi/v1/order",
                          {"symbol": symbol, "orderId": order_id}, quiet=True)
     if res and float(res.get("avgPrice", 0)) > 0:
@@ -653,11 +872,16 @@ def get_fill_price(symbol: str, order_id: int) -> float:
 
 
 def get_open_orders(symbol: str) -> list[dict]:
+    if DRY_RUN:
+        return _sim_open_orders(symbol)
     return signed_request("GET", "/fapi/v1/openOrders",
                           {"symbol": symbol}, quiet=True) or []
 
 
 def cancel_all_orders(symbol: str):
+    if DRY_RUN:
+        _sim_cancel_all(symbol)
+        return
     signed_request("DELETE", "/fapi/v1/allOpenOrders",
                    {"symbol": symbol}, quiet=True)
 
@@ -667,6 +891,8 @@ def cancel_all_orders(symbol: str):
 # ══════════════════════════════════════════════════════════════════════
 def place_market(symbol: str, side: str, qty_str: str,
                  reduce_only: bool = False) -> dict | None:
+    if DRY_RUN:
+        return _sim_place_market(symbol, side, qty_str, reduce_only)
     params = {
         "symbol":   symbol,
         "side":     side,
@@ -680,6 +906,8 @@ def place_market(symbol: str, side: str, qty_str: str,
 
 def place_limit_reduce(symbol: str, side: str, qty_str: str,
                        price_str: str) -> dict | None:
+    if DRY_RUN:
+        return _sim_place_limit(symbol, side, qty_str, price_str)
     params = {
         "symbol":      symbol,
         "side":        side,
@@ -700,6 +928,8 @@ def place_stop_market(symbol: str, side: str, qty_str: str,
     注意：closePosition=true 时，币安禁止同时传 reduceOnly / quantity，
     否则会被拒单（-1106 Parameter not required）。所以两种模式分开构造参数。
     """
+    if DRY_RUN:
+        return _sim_place_stop(symbol, side, qty_str, stop_price_str, close_position)
     params = {
         "symbol":      symbol,
         "side":        side,
@@ -1523,6 +1753,8 @@ def run():
     print("  BTC 自动交易 | ETH 自动交易 | DOGE " +
           ("自动交易" if DOGE_ENABLE_TRADE else "仅预警"))
     print("  原则：指标触发即开仓；止盈/止损挂单失败只告警、不平仓")
+    if DRY_RUN:
+        print("  🧪 模拟模式（dry-run）：真实行情驱动模拟成交，绝不真实下单")
     print("=" * 64)
     logger.info("机器人启动")
 
@@ -1569,6 +1801,9 @@ def run():
         f"{doge_line}"
         f"轮询间隔: {POLL_INTERVAL}s"
     )
+    if DRY_RUN:
+        startup_msg = (f"🧪 *模拟模式（dry-run）*：以下均为模拟成交，不会真实下单\n"
+                       f"模拟资金 ${DRY_RUN_BALANCE:,.0f} 起步\n\n" + startup_msg)
     print(startup_msg.replace("*", "").replace("`", ""))
     send_tg(startup_msg)
 
