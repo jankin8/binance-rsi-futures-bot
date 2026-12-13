@@ -85,5 +85,9 @@ python -m unittest discover -s tests -v
 ```
 覆盖 RSI / ATR 计算、数量与价格格式化、时间同步偏移、退避策略、启动配置校验、签名请求重试与模拟模式成交数学（mock，不连网、不需要密钥）。
 
+## 参与贡献
+
+欢迎提 issue 和 PR，流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。提 PR 前请跑通全部单元测试；策略改动请先用 dry-run 模拟模式验证。
+
 ## License
 MIT — 见 [LICENSE](LICENSE)
