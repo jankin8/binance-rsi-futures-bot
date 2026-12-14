@@ -1,4 +1,4 @@
-"""稳健性改进的单元测试：时间同步偏移、退避策略、启动配置校验、签名请求重试。
+"""稳健性改进的单元测试：时间同步偏移、退避策略、启动配置校验、签名请求重试、SIGTERM 优雅停机。
 
 不连网（requests 用 mock 替代）、不需要真实密钥。
 运行：python -m unittest discover -s tests -v
@@ -145,6 +145,35 @@ class TestSignedRequestRetry(unittest.TestCase):
         self.assertEqual(res, {"ok": 3})
         self.assertEqual(len(stamps), 2)
         self.assertGreater(stamps[1], stamps[0])
+
+
+class TestGracefulShutdown(unittest.TestCase):
+    """SIGTERM 优雅停机：信号只置标志位，分片睡眠可被打断，收尾发 TG 通知。"""
+
+    def setUp(self):
+        bot._stop_requested = False
+
+    def tearDown(self):
+        bot._stop_requested = False
+
+    def test_sigterm_handler_sets_flag(self):
+        self.assertFalse(bot._stop_requested)
+        bot._handle_sigterm(15, None)
+        self.assertTrue(bot._stop_requested)
+
+    def test_sleep_returns_false_when_not_stopped(self):
+        self.assertFalse(bot._sleep_interruptible(0.05))
+
+    def test_sleep_interrupted_by_stop_flag(self):
+        bot._stop_requested = True
+        # 标志已置位时不应真的睡满 60 秒
+        self.assertTrue(bot._sleep_interruptible(60))
+
+    def test_shutdown_notifies_via_tg(self):
+        with mock.patch.object(bot, "send_tg") as tg:
+            bot._shutdown_gracefully()
+        tg.assert_called_once()
+        self.assertIn("SIGTERM", tg.call_args[0][0])
 
 
 if __name__ == "__main__":

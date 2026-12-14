@@ -34,6 +34,7 @@
 ║   · 服务器时间同步（启动+每小时，-1021 自动校时重试）                       ║
 ║   · 启动配置校验（密钥/参数不合理直接说清并退出）                           ║
 ║   · 模拟模式 dry-run（DRY_RUN=1：真实行情+模拟成交，签名请求硬拦截）       ║
+║   · 优雅停机：Ctrl+C / SIGTERM（systemd、docker stop）均发 TG 通知后退出   ║
 ║   · 精度启动时从交易所自动拉取；日志自动轮转（5MB×3）                      ║
 ╚══════════════════════════════════════════════════════════════════════╝
 
@@ -47,6 +48,7 @@ import hmac
 import logging
 import math
 import os
+import signal
 import time
 from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
@@ -86,7 +88,9 @@ if os.environ.get("DRY_RUN_BALANCE"):
     try:
         DRY_RUN_BALANCE = float(os.environ["DRY_RUN_BALANCE"])
     except ValueError:
-        pass
+        # 写错（如带千分位逗号）时显眼提示，而不是静默用默认值跑偏
+        print(f"  ⚠️ 环境变量 DRY_RUN_BALANCE={os.environ['DRY_RUN_BALANCE']!r} 不是有效数字，"
+              f"已忽略，模拟资金使用默认值 ${DRY_RUN_BALANCE:,.0f}")
 
 # ══════════════════════════════════════════════════════════════════════
 #  📈 BTC 交易参数
@@ -1745,6 +1749,40 @@ def maybe_heartbeat():
 
 
 # ══════════════════════════════════════════════════════════════════════
+#  🛑 优雅停机（SIGTERM）
+# ══════════════════════════════════════════════════════════════════════
+# 在服务器上用 systemd / docker / nohup 运行时，停机走的是 SIGTERM，
+# 不是 Ctrl+C。旧版只处理 KeyboardInterrupt，SIGTERM 会直接杀掉进程：
+# 没有 TG 停机通知、日志也可能来不及落盘，人会以为机器人还活着。
+# 这里信号处理只置标志位，不打断正在进行的下单序列；主循环在每轮
+# 检查点与轮询等待中响应，收尾（TG 通知+日志）后退出。
+_stop_requested = False
+
+
+def _handle_sigterm(signum, frame):
+    global _stop_requested
+    _stop_requested = True
+
+
+def _sleep_interruptible(seconds: float) -> bool:
+    """分片睡眠，期间收到停止信号立即返回 True；正常睡满返回 False。"""
+    deadline = time.time() + seconds
+    while not _stop_requested:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            return False
+        time.sleep(min(1.0, remaining))
+    return True
+
+
+def _shutdown_gracefully():
+    """SIGTERM 收尾：终端提示 + TG 停机通知 + 日志落盘，与 Ctrl+C 路径一致。"""
+    print("\n⏹ 收到停止信号（SIGTERM），优雅退出")
+    send_tg("⏹ *RSI 多标的机器人收到停止信号（SIGTERM），已优雅退出*")
+    logger.info("机器人收到 SIGTERM，已优雅退出")
+
+
+# ══════════════════════════════════════════════════════════════════════
 #  🚀 主循环
 # ══════════════════════════════════════════════════════════════════════
 def run():
@@ -1757,6 +1795,12 @@ def run():
         print("  🧪 模拟模式（dry-run）：真实行情驱动模拟成交，绝不真实下单")
     print("=" * 64)
     logger.info("机器人启动")
+
+    # 注册 SIGTERM 处理（systemd/docker 停机）；非主线程等场景注册失败不影响运行
+    try:
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+    except (ValueError, OSError) as e:
+        logger.warning(f"SIGTERM 处理注册失败（仍可用 Ctrl+C 停止）: {e}")
 
     problems = validate_config()
     if problems:
@@ -1810,6 +1854,10 @@ def run():
     last_time_sync = time.time()
     while True:
         try:
+            if _stop_requested:
+                _shutdown_gracefully()
+                break
+
             ts = datetime.now().strftime("%H:%M:%S")
             print(f"\n[{ts}] ── 轮询开始 ──")
 
@@ -1823,7 +1871,9 @@ def run():
                 sync_server_time()
                 last_time_sync = time.time()
 
-            time.sleep(POLL_INTERVAL)
+            if _stop_requested or _sleep_interruptible(POLL_INTERVAL):
+                _shutdown_gracefully()
+                break
 
         except KeyboardInterrupt:
             print("\n⏹ 收到停止信号")
@@ -1834,7 +1884,7 @@ def run():
             print(f"  ❌ 主循环异常: {e}")
             logger.exception(f"主循环异常: {e}")
             send_tg(f"⚠️ *主循环异常*\n`{e}`\n{now_str()}")
-            time.sleep(15)
+            _sleep_interruptible(15)
 
 
 if __name__ == "__main__":

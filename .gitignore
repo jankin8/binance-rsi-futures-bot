@@ -1,5 +1,6 @@
 __pycache__/
 *.pyc
 rsi_bot_v3.log
+rsi_bot_v3.log.*
 .env
 .venv/
