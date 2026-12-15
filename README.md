@@ -69,7 +69,7 @@ python rsi_bot_v3.py
 ```
 rsi_bot_v3.py      # 主程序（单文件，V3.3）
 requirements.txt   # requests, pandas
-tests/             # 指标 / 格式化 / 稳健性（时间同步、退避、配置校验、重试、优雅停机）/ 模拟模式的单元测试（不连网）
+tests/             # 指标 / 格式化 / 稳健性（时间同步、退避、配置校验、重试、优雅停机、查询失败处理）/ 模拟模式的单元测试（不连网）
 .env.example       # 环境变量模板（不要提交填了真实密钥的文件）
 CHANGELOG.md       # 版本更新记录
 .github/           # CI（语法检查+单元测试）与 Dependabot 配置

@@ -837,7 +837,13 @@ def _sim_cancel_all(symbol: str):
 # ══════════════════════════════════════════════════════════════════════
 #  💰 账户 & 持仓查询
 # ══════════════════════════════════════════════════════════════════════
-def get_usdt_balance() -> float:
+def get_usdt_balance() -> float | None:
+    """可用 USDT 余额；查询失败返回 None（与“余额为 0”严格区分）。
+
+    旧版失败时返回 0.0：ETH/DOGE 会误报“余额不足”并进入 30 分钟冷却，
+    一次网络抖动就可能错过整个信号窗口。调用方拿到 None 时应本轮跳过、
+    下轮重试，不发告警、不进冷却。
+    """
     if DRY_RUN:
         return _sim_balance
     data = signed_request("GET", "/fapi/v2/balance", quiet=True)
@@ -845,11 +851,18 @@ def get_usdt_balance() -> float:
         for a in data:
             if a["asset"] == "USDT":
                 return float(a["availableBalance"])
-    return 0.0
+    return None
 
 
-def get_position(symbol: str) -> tuple[float, float, float]:
-    """返回 (positionAmt, entryPrice, unrealizedPnl)"""
+def get_position(symbol: str) -> tuple[float, float, float] | None:
+    """返回 (positionAmt, entryPrice, unrealizedPnl)；查询失败返回 None。
+
+    旧版失败时返回 (0, 0, 0)，与“真实空仓”无法区分，后果有二：
+    ① 持仓中查询失败 → 被误判“已平仓”，ETH/DOGE 会撤销全部挂单
+       （含保护性止损）并误发平仓通知，仓位裸奔；
+    ② 空仓判断被污染 → 可能在已有仓位上重复开仓。
+    调用方拿到 None 时必须本轮跳过：不更新持仓记忆、不撤单、不开仓。
+    """
     if DRY_RUN:
         return _sim_get_position(symbol)
     data = signed_request("GET", "/fapi/v2/positionRisk",
@@ -860,7 +873,7 @@ def get_position(symbol: str) -> tuple[float, float, float]:
                 return (float(p["positionAmt"]),
                         float(p["entryPrice"]),
                         float(p["unRealizedProfit"]))
-    return 0.0, 0.0, 0.0
+    return None
 
 
 def get_fill_price(symbol: str, order_id: int) -> float:
@@ -875,11 +888,13 @@ def get_fill_price(symbol: str, order_id: int) -> float:
     return 0.0
 
 
-def get_open_orders(symbol: str) -> list[dict]:
+def get_open_orders(symbol: str) -> list[dict] | None:
+    """当前挂单列表；查询失败返回 None（与“确实没有挂单”的 [] 区分，
+    心跳据此显示“查询失败”而不是误报“无止损单”）。"""
     if DRY_RUN:
         return _sim_open_orders(symbol)
     return signed_request("GET", "/fapi/v1/openOrders",
-                          {"symbol": symbol}, quiet=True) or []
+                          {"symbol": symbol}, quiet=True)
 
 
 def cancel_all_orders(symbol: str):
@@ -1025,7 +1040,12 @@ def _btc_open(side: str, rsi: float):
     side_label = "抄底做多" if side == "BUY" else "摸顶做空"
 
     # ① 防多开：再次确认无持仓（灰尘仓位视为无仓）
-    pos_amt, _, _ = get_position(BTC_SYMBOL)
+    pos = get_position(BTC_SYMBOL)
+    if pos is None:
+        # 持仓未知时绝不开仓：查询失败≠空仓，误开会叠加仓位
+        logger.warning("BTC 持仓查询失败，本轮跳过开仓（持仓未知，不冒重复开仓风险）")
+        return
+    pos_amt = pos[0]
     if _btc_has_position(pos_amt):
         msg = (f"🛡️ *BTC 防爆拦截*\n"
                f"RSI={rsi:.1f} 触发，但已持仓 `{pos_amt}`，拦截多开")
@@ -1036,6 +1056,9 @@ def _btc_open(side: str, rsi: float):
 
     # ② 获取余额 & 计算仓位
     balance = get_usdt_balance()
+    if balance is None:
+        logger.warning("BTC 余额查询失败，本轮跳过开仓，下轮重试")
+        return
     if balance <= 0:
         print("  [BTC] 余额为0，跳过开仓")
         return
@@ -1073,7 +1096,10 @@ def _btc_open(side: str, rsi: float):
         logger.warning("BTC 未获取成交价，降级使用标记价")
 
     # 实际持仓数量（市价单可能部分成交）：reduceOnly 止盈单数量不得超过实际持仓
-    btc_pos_amt, _, _ = get_position(BTC_SYMBOL)
+    pos_after = get_position(BTC_SYMBOL)
+    btc_pos_amt = pos_after[0] if pos_after is not None else 0.0
+    if pos_after is None:
+        logger.warning("BTC 开仓后持仓查询失败，止盈按请求数量挂单")
     tp_qty_s = _tp_sl_qty_s(final_qty_f, abs(btc_pos_amt), _BTC_QTY_PREC)
     if tp_qty_s != final_qty_s:
         logger.info(f"BTC 部分成交 | 请求={final_qty_s} 实际持仓={btc_pos_amt} | 止盈按 {tp_qty_s} 挂单")
@@ -1141,7 +1167,12 @@ def check_btc():
         return
 
     # ② 被动检测止盈/止损是否已触发
-    pos_amt, _, _ = get_position(BTC_SYMBOL)
+    pos = get_position(BTC_SYMBOL)
+    if pos is None:
+        # 查询失败≠已平仓：不更新持仓记忆、不触发平仓检测，本轮跳过
+        logger.warning("BTC 持仓查询失败，本轮跳过（不更新持仓记忆）")
+        return
+    pos_amt = pos[0]
     if _btc_last_known_pos != 0.0 and pos_amt == 0.0:
         logger.info(f"BTC 持仓归零检测：上轮={_btc_last_known_pos} → 本轮=0")
         send_tg(
@@ -1197,7 +1228,12 @@ def check_eth():
         return
 
     # ② 被动检测止盈/止损是否已触发
-    pos_amt, pos_entry, pos_pnl = get_position(ETH_SYMBOL)
+    pos = get_position(ETH_SYMBOL)
+    if pos is None:
+        # 查询失败≠已平仓：绝不能据此撤单（会撤掉保护性止损），本轮跳过
+        logger.warning("ETH 持仓查询失败，本轮跳过（不撤单、不更新持仓记忆）")
+        return
+    pos_amt, pos_entry, pos_pnl = pos
     if _eth_last_known_pos != 0.0 and pos_amt == 0.0:
         logger.info(f"ETH 持仓归零检测：上轮={_eth_last_known_pos} → 本轮=0")
         # 仓位已归零：撤掉残留的止盈或止损挂单，避免留下孤儿单
@@ -1299,6 +1335,10 @@ def _eth_open(direction: str, rsi: float, is_reversal: bool = False):
 
     # ① 余额检查（保证金确实不足时无法开仓，这是物理限制，非风控拦截）
     balance  = get_usdt_balance()
+    if balance is None:
+        # 查询失败≠余额不足：不发告警、不进冷却，下轮重试，避免抖动错过信号
+        logger.warning("ETH 余额查询失败，本轮跳过开仓，下轮重试")
+        return
     required = ETH_TRADE_USDT / ETH_LEVERAGE
     if balance < required * 1.05:
         send_tg(
@@ -1345,7 +1385,10 @@ def _eth_open(direction: str, rsi: float, is_reversal: bool = False):
         logger.warning("ETH 未获取成交价，降级使用标记价")
 
     # 实际持仓数量（市价单可能部分成交）：reduceOnly 止盈单数量不得超过实际持仓
-    eth_pos_amt, _, _ = get_position(ETH_SYMBOL)
+    pos_after = get_position(ETH_SYMBOL)
+    eth_pos_amt = pos_after[0] if pos_after is not None else 0.0
+    if pos_after is None:
+        logger.warning("ETH 开仓后持仓查询失败，止盈/止损按请求数量挂单")
     tp_qty_s = _tp_sl_qty_s(qty_f, abs(eth_pos_amt), _ETH_QTY_PREC)
     if tp_qty_s != qty_s:
         logger.info(f"ETH 部分成交 | 请求={qty_s} 实际持仓={eth_pos_amt} | 止盈按 {tp_qty_s} 挂单")
@@ -1484,7 +1527,12 @@ def check_doge():
         return
 
     # ② 被动检测止盈/止损是否已触发
-    pos_amt, pos_entry, pos_pnl = get_position(DOGE_SYMBOL)
+    pos = get_position(DOGE_SYMBOL)
+    if pos is None:
+        # 查询失败≠已平仓：绝不能据此撤单（会撤掉保护性止损），本轮跳过
+        logger.warning("DOGE 持仓查询失败，本轮跳过（不撤单、不更新持仓记忆）")
+        return
+    pos_amt, pos_entry, pos_pnl = pos
     if _doge_last_known_pos != 0.0 and pos_amt == 0.0:
         logger.info(f"DOGE 持仓归零检测：上轮={_doge_last_known_pos} → 本轮=0")
         cancel_all_orders(DOGE_SYMBOL)
@@ -1573,6 +1621,10 @@ def _doge_open(direction: str, rsi_fast: float, rsi_slow: float,
 
     # ① 余额检查
     balance  = get_usdt_balance()
+    if balance is None:
+        # 查询失败≠余额不足：不发告警、不进冷却，下轮重试，避免抖动错过信号
+        logger.warning("DOGE 余额查询失败，本轮跳过开仓，下轮重试")
+        return
     required = DOGE_TRADE_USDT / DOGE_LEVERAGE
     if balance < required * 1.05:
         send_tg(
@@ -1617,7 +1669,10 @@ def _doge_open(direction: str, rsi_fast: float, rsi_slow: float,
         logger.warning("DOGE 未获取成交价，降级使用标记价")
 
     # 实际持仓数量（市价单可能部分成交）：reduceOnly 止盈单数量不得超过实际持仓
-    doge_pos_amt, _, _ = get_position(DOGE_SYMBOL)
+    pos_after = get_position(DOGE_SYMBOL)
+    doge_pos_amt = pos_after[0] if pos_after is not None else 0.0
+    if pos_after is None:
+        logger.warning("DOGE 开仓后持仓查询失败，止盈/止损按请求数量挂单")
     tp_qty_s = _tp_sl_qty_s(qty_f, abs(doge_pos_amt), _DOGE_QTY_PREC)
     if tp_qty_s != qty_s:
         logger.info(f"DOGE 部分成交 | 请求={qty_s} 实际持仓={doge_pos_amt} | 止盈按 {tp_qty_s} 挂单")
@@ -1691,52 +1746,73 @@ def maybe_heartbeat():
     _next_heartbeat = datetime.now() + timedelta(hours=HEARTBEAT_HOURS)
 
     balance = get_usdt_balance()
+    balance_s = f"${balance:,.2f} USDT" if balance is not None else "⚠️ 查询失败"
 
     # BTC 持仓
-    btc_amt, btc_entry, btc_pnl = get_position(BTC_SYMBOL)
-    if abs(btc_amt) > 0.0001:
-        btc_pos = (f"{'多' if btc_amt > 0 else '空'} `{abs(btc_amt):.4f}` BTC\n"
-                   f"   均价: `{btc_entry:.1f}` | 浮盈: `{btc_pnl:+.2f}` USDT")
+    btc_pos_data = get_position(BTC_SYMBOL)
+    if btc_pos_data is None:
+        btc_amt = None
+        btc_pos = "⚠️ 持仓查询失败"
     else:
-        btc_pos = "空仓 💤"
+        btc_amt, btc_entry, btc_pnl = btc_pos_data
+        if abs(btc_amt) > 0.0001:
+            btc_pos = (f"{'多' if btc_amt > 0 else '空'} `{abs(btc_amt):.4f}` BTC\n"
+                       f"   均价: `{btc_entry:.1f}` | 浮盈: `{btc_pnl:+.2f}` USDT")
+        else:
+            btc_pos = "空仓 💤"
 
     # ETH 持仓 & 止损
-    eth_amt, eth_entry, eth_pnl = get_position(ETH_SYMBOL)
+    eth_pos_data = get_position(ETH_SYMBOL)
     eth_orders = get_open_orders(ETH_SYMBOL)
-    eth_sl_info = "⚠️ 无止损单"
-    for o in eth_orders:
-        if o["type"] == "STOP_MARKET":
-            eth_sl_info = f"止损 @ `{float(o['stopPrice']):.2f}`"
-            break
-    if abs(eth_amt) > 0.001:
-        eth_pos = (f"{'多' if eth_amt > 0 else '空'} `{abs(eth_amt):.4f}` ETH\n"
-                   f"   均价: `{eth_entry:.2f}` | 浮盈: `{eth_pnl:+.2f}` USDT\n"
-                   f"   {eth_sl_info}")
+    if eth_orders is None:
+        eth_sl_info = "⚠️ 挂单查询失败"
     else:
-        eth_pos = "空仓 💤"
+        eth_sl_info = "⚠️ 无止损单"
+        for o in eth_orders:
+            if o["type"] == "STOP_MARKET":
+                eth_sl_info = f"止损 @ `{float(o['stopPrice']):.2f}`"
+                break
+    if eth_pos_data is None:
+        eth_amt = None
+        eth_pos = "⚠️ 持仓查询失败"
+    else:
+        eth_amt, eth_entry, eth_pnl = eth_pos_data
+        if abs(eth_amt) > 0.001:
+            eth_pos = (f"{'多' if eth_amt > 0 else '空'} `{abs(eth_amt):.4f}` ETH\n"
+                       f"   均价: `{eth_entry:.2f}` | 浮盈: `{eth_pnl:+.2f}` USDT\n"
+                       f"   {eth_sl_info}")
+        else:
+            eth_pos = "空仓 💤"
 
     # DOGE 持仓 & 止损
     if DOGE_ENABLE_TRADE:
-        doge_amt, doge_entry, doge_pnl = get_position(DOGE_SYMBOL)
+        doge_pos_data = get_position(DOGE_SYMBOL)
         doge_orders = get_open_orders(DOGE_SYMBOL)
-        doge_sl_info = "⚠️ 无止损单"
-        for o in doge_orders:
-            if o["type"] == "STOP_MARKET":
-                doge_sl_info = f"止损 @ `{float(o['stopPrice']):.5f}`"
-                break
-        if abs(doge_amt) > 0.5:
-            doge_pos = (f"{'多' if doge_amt > 0 else '空'} `{abs(doge_amt):.0f}` DOGE\n"
-                        f"   均价: `{doge_entry:.5f}` | 浮盈: `{doge_pnl:+.2f}` USDT\n"
-                        f"   {doge_sl_info}")
+        if doge_orders is None:
+            doge_sl_info = "⚠️ 挂单查询失败"
         else:
-            doge_pos = "空仓 💤"
+            doge_sl_info = "⚠️ 无止损单"
+            for o in doge_orders:
+                if o["type"] == "STOP_MARKET":
+                    doge_sl_info = f"止损 @ `{float(o['stopPrice']):.5f}`"
+                    break
+        if doge_pos_data is None:
+            doge_pos = "⚠️ 持仓查询失败"
+        else:
+            doge_amt, doge_entry, doge_pnl = doge_pos_data
+            if abs(doge_amt) > 0.5:
+                doge_pos = (f"{'多' if doge_amt > 0 else '空'} `{abs(doge_amt):.0f}` DOGE\n"
+                            f"   均价: `{doge_entry:.5f}` | 浮盈: `{doge_pnl:+.2f}` USDT\n"
+                            f"   {doge_sl_info}")
+            else:
+                doge_pos = "空仓 💤"
     else:
         doge_pos = "仅预警模式"
 
     msg = (
         f"💓 *24H 系统心跳*\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"可用余额: `${balance:,.2f}` USDT\n\n"
+        f"可用余额: {balance_s}\n\n"
         f"*BTC 持仓*\n{btc_pos}\n\n"
         f"*ETH 持仓*\n{eth_pos}\n\n"
         f"*DOGE 持仓*\n{doge_pos}\n\n"
@@ -1744,7 +1820,7 @@ def maybe_heartbeat():
         f"时间: {now_str()}"
     )
     send_tg(msg)
-    logger.info(f"心跳 | 余额={balance:.2f} | BTC={btc_amt} | ETH={eth_amt}")
+    logger.info(f"心跳 | 余额={balance} | BTC={btc_amt} | ETH={eth_amt}")
     print(f"  [心跳] 已发送")
 
 
