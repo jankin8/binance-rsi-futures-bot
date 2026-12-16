@@ -29,6 +29,11 @@ class TestRSI(unittest.TestCase):
         closes = [float(100 - i) for i in range(40)]
         self.assertEqual(calc_rsi_wilder(closes), 0.0)
 
+    def test_wilder_flat_is_neutral_50(self):
+        # 全程毫无涨跌（行情冻结/数据异常）：旧版误报 100（超买），
+        # 会触发做空信号；现返回中性 50
+        self.assertEqual(calc_rsi_wilder([100.0] * 40), 50.0)
+
     def test_wilder_too_short(self):
         self.assertIsNone(calc_rsi_wilder([1.0, 2.0, 3.0]))
 

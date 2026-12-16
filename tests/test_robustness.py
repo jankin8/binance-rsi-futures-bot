@@ -100,11 +100,19 @@ class TestSignedRequestRetry(unittest.TestCase):
         self.addCleanup(keys.stop)
 
     def test_5xx_then_success(self):
+        # 下单遇 5xx（结果未知）：重试前先查单，币安明确 -2013 不存在才重发，
+        # 且两次下单共用同一个 newClientOrderId（幂等键）
         seq = [FakeResp(503, text="busy"), FakeResp(200, {"ok": 1})]
-        with mock.patch.object(bot.requests, "post", side_effect=seq) as post:
+        not_exist = FakeResp(400, {"code": -2013, "msg": "Order does not exist."},
+                             text='{"code":-2013,"msg":"Order does not exist."}')
+        with mock.patch.object(bot.requests, "post", side_effect=seq) as post, \
+             mock.patch.object(bot.requests, "get", return_value=not_exist) as get:
             res = bot.signed_request("POST", "/fapi/v1/order", {"symbol": "BTCUSDT"})
         self.assertEqual(res, {"ok": 1})
         self.assertEqual(post.call_count, 2)
+        self.assertEqual(get.call_count, 1)  # 重发前查过一次单
+        cids = [c.kwargs["params"]["newClientOrderId"] for c in post.call_args_list]
+        self.assertEqual(cids[0], cids[1])
 
     def test_minus_1021_resyncs_and_retries(self):
         seq = [FakeResp(400, {"code": -1021, "msg": "Timestamp outside recvWindow"}),
@@ -139,7 +147,10 @@ class TestSignedRequestRetry(unittest.TestCase):
             counter[0] += 1.0
             return counter[0]
 
+        not_exist = FakeResp(400, {"code": -2013, "msg": "Order does not exist."},
+                             text='{"code":-2013,"msg":"Order does not exist."}')
         with mock.patch.object(bot.requests, "post", side_effect=fake_post), \
+             mock.patch.object(bot.requests, "get", return_value=not_exist), \
              mock.patch.object(bot.time, "time", side_effect=fake_time):
             res = bot.signed_request("POST", "/fapi/v1/order", {"symbol": "BTCUSDT"})
         self.assertEqual(res, {"ok": 3})
@@ -174,6 +185,56 @@ class TestGracefulShutdown(unittest.TestCase):
             bot._shutdown_gracefully()
         tg.assert_called_once()
         self.assertIn("SIGTERM", tg.call_args[0][0])
+
+
+class TestLoopErrorThrottle(unittest.TestCase):
+    """主循环异常 TG 限流：同异常 30 分钟只推一次，新异常立即推。"""
+
+    def setUp(self):
+        bot._loop_error_last_msg = ""
+        bot._loop_error_last_alert_ts = 0.0
+
+    def test_first_error_alerts_repeat_suppressed(self):
+        self.assertTrue(bot._should_alert_loop_error("boom"))
+        self.assertFalse(bot._should_alert_loop_error("boom"))
+        self.assertFalse(bot._should_alert_loop_error("boom"))
+
+    def test_new_error_alerts_immediately(self):
+        self.assertTrue(bot._should_alert_loop_error("boom"))
+        self.assertTrue(bot._should_alert_loop_error("different boom"))
+
+    def test_same_error_alerts_again_after_interval(self):
+        self.assertTrue(bot._should_alert_loop_error("boom"))
+        bot._loop_error_last_alert_ts -= bot.LOOP_ERROR_ALERT_INTERVAL + 1
+        self.assertTrue(bot._should_alert_loop_error("boom"))
+
+
+class TestDogeCooldownSkipsFetch(unittest.TestCase):
+    """DOGE 交易模式冷却期直接跳过：不拉 K 线、不查持仓（与 BTC/ETH 一致）。"""
+
+    def tearDown(self):
+        bot._doge_cooldown_until = None
+
+    def test_cooldown_skips_everything(self):
+        bot._doge_cooldown_until = bot.datetime.now() + bot.timedelta(minutes=10)
+        with mock.patch.object(bot, "DOGE_ENABLE_TRADE", True), \
+             mock.patch.object(bot, "fetch_closes") as fetch, \
+             mock.patch.object(bot, "get_position") as pos:
+            bot.check_doge()
+        fetch.assert_not_called()
+        pos.assert_not_called()
+
+    def test_alert_mode_ignores_trade_cooldown(self):
+        # 仅预警模式不看交易冷却，照常拉行情发预警
+        bot._doge_cooldown_until = bot.datetime.now() + bot.timedelta(minutes=10)
+        bot._doge_alert_cooldown = {}
+        closes = [100.0 + i for i in range(40)]  # 持续上涨 → 双周期超买
+        with mock.patch.object(bot, "DOGE_ENABLE_TRADE", False), \
+             mock.patch.object(bot, "fetch_closes", return_value=closes) as fetch, \
+             mock.patch.object(bot, "send_tg") as tg:
+            bot.check_doge()
+        fetch.assert_called()
+        tg.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -31,6 +31,7 @@
 ║   · 文件日志 rsi_bot_v3.log（含挂单失败的币安返回真因）                  ║
 ║   · 24 小时心跳播报（含 BTC/ETH/DOGE 三仓状态）                         ║
 ║   · 签名请求重试+退避（5xx/429/418 分级处理），失败原因落盘               ║
+║   · 下单幂等保护：结果未知时先查单再决定重发，防断网重试重复开仓          ║
 ║   · 服务器时间同步（启动+每小时，-1021 自动校时重试）                       ║
 ║   · 启动配置校验（密钥/参数不合理直接说清并退出）                           ║
 ║   · 模拟模式 dry-run（DRY_RUN=1：真实行情+模拟成交，签名请求硬拦截）       ║
@@ -50,6 +51,7 @@ import math
 import os
 import signal
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 from urllib.parse import urlencode
@@ -307,6 +309,31 @@ def _binance_error_code(resp) -> int | None:
         return None
 
 
+def _new_client_order_id() -> str:
+    """生成下单幂等键（币安 newClientOrderId，限 36 字符内字母数字）。
+
+    同一笔逻辑订单的多次重试共用同一个 ID：若某次请求其实已被币安
+    执行、只是响应在路上丢了（5xx/断网），重试前可凭此 ID 查单确认，
+    避免盲目重发造成重复开仓。
+    """
+    return f"rsi{uuid.uuid4().hex[:24]}"
+
+
+def _query_order_by_client_id(symbol: str, client_order_id: str) -> tuple[dict | None, bool]:
+    """按 origClientOrderId 查单，返回 (订单dict或None, 是否确认不存在)。
+
+    第二个值仅当币安明确返回 -2013（订单不存在）时为 True——只有这时
+    才允许重新下单；查单本身失败（网络/5xx）时为 False，调用方不得
+    盲目重发下单请求（宁可本轮放弃，也不能冒重复开仓的风险）。
+    """
+    res = signed_request("GET", "/fapi/v1/order",
+                         {"symbol": symbol, "origClientOrderId": client_order_id},
+                         quiet=True)
+    if res and res.get("orderId"):
+        return res, False
+    return None, ("-2013" in _last_api_error)
+
+
 def signed_request(method: str, endpoint: str, params: dict = None, quiet=False) -> dict | None:
     """带签名 + 重试的统一请求入口。
 
@@ -316,6 +343,11 @@ def signed_request(method: str, endpoint: str, params: dict = None, quiet=False)
       418（IP 被封）：等待 60 秒后放弃本次请求，避免延长封禁。
     - 4xx 业务拒单：返回体 code+msg 落盘；-1021（时间超窗）先校时再重试一次。
     - quiet=True 的设置类请求（如重复设杠杆/保证金模式）降级为 INFO，避免刷屏。
+    - 下单请求（POST /fapi/v1/order）幂等保护：自动带 newClientOrderId，
+      且 5xx/断网这类“结果未知”的失败后，重试前先凭该 ID 查单——
+      查到订单直接返回（已成交/已挂单，不再重发）；币安明确说不存在
+      （-2013）才重新下单；查单也失败则放弃本次下单，绝不盲目重发。
+      429/418/-1021/业务拒单都是币安明确未执行的响应，不算结果未知。
     """
     global _last_api_error
     if DRY_RUN:
@@ -328,7 +360,31 @@ def signed_request(method: str, endpoint: str, params: dict = None, quiet=False)
     url = f"{BASE_URL}{endpoint}"
     resynced = False
 
+    # 下单幂等：同一笔逻辑订单的所有重试共用同一个 newClientOrderId
+    is_order_post = (method == "POST" and endpoint == "/fapi/v1/order")
+    client_order_id = ""
+    if is_order_post:
+        client_order_id = str(base_params.get("newClientOrderId") or _new_client_order_id())
+        base_params["newClientOrderId"] = client_order_id
+    ambiguous = False  # 上一次尝试结果未知（5xx/断网：订单可能已执行）
+
     for attempt in range(4):
+        if is_order_post and ambiguous:
+            # 重发下单前先查单：上一笔可能已经执行，只是响应丢了
+            found, not_exist = _query_order_by_client_id(
+                str(base_params.get("symbol", "")), client_order_id)
+            if found is not None:
+                logger.warning(f"下单重试前查单确认订单已存在，不再重发 | "
+                               f"clientOrderId={client_order_id} | orderId={found.get('orderId')}")
+                return found
+            if not not_exist:
+                _last_api_error = (f"下单结果未知且查单失败（clientOrderId={client_order_id}），"
+                                   f"为防重复开仓已放弃重试，请人工核对持仓")
+                logger.error(_last_api_error)
+                return None
+            logger.info(f"查单确认订单不存在（-2013），安全重试下单 | clientOrderId={client_order_id}")
+            ambiguous = False
+
         p = dict(base_params)
         p["recvWindow"] = RECV_WINDOW
         p["timestamp"] = _now_ms()
@@ -362,8 +418,9 @@ def signed_request(method: str, endpoint: str, params: dict = None, quiet=False)
                     time.sleep(wait)
                 continue
 
-            # 5xx：服务端临时故障，退避重试
+            # 5xx：服务端临时故障，退避重试（下单请求结果未知，下轮重试前先查单）
             if r.status_code >= 500:
+                ambiguous = True
                 wait = _backoff_seconds(r.status_code, attempt)
                 logger.warning(f"API 5xx 重试 | {method} {endpoint} | attempt={attempt+1} | {r.text[:200]}")
                 if attempt < 3:
@@ -377,6 +434,16 @@ def signed_request(method: str, endpoint: str, params: dict = None, quiet=False)
                 sync_server_time()
                 continue
 
+            # 下单被拒且原因是 clientOrderId 重复：说明先前结果未知的那次
+            # 其实已执行成功 —— 查单拿回原订单，不当失败处理
+            if is_order_post and "duplicate" in r.text.lower():
+                found, _ = _query_order_by_client_id(
+                    str(base_params.get("symbol", "")), client_order_id)
+                if found is not None:
+                    logger.warning(f"下单遇 clientOrderId 重复，查单确认原订单存在 | "
+                                   f"clientOrderId={client_order_id} | orderId={found.get('orderId')}")
+                    return found
+
             # 其余 4xx：币安业务拒单，返回体里的 code+msg 才是真因 —— 必须落盘
             if quiet:
                 logger.info(f"API {r.status_code}(quiet) | {method} {endpoint} | {r.text[:200]}")
@@ -385,12 +452,23 @@ def signed_request(method: str, endpoint: str, params: dict = None, quiet=False)
                 print(f"  [API {r.status_code}] {r.text[:200]}")
             return None
         except Exception as e:
+            # 断网/超时：请求可能已送达并执行（下单请求下轮重试前先查单）
+            ambiguous = True
             _last_api_error = f"EXCEPTION {e}"
             wait = _backoff_seconds(0, attempt)
             logger.error(f"签名请求异常 | {method} {endpoint} | attempt={attempt+1} | {e}")
             print(f"  [请求异常 attempt={attempt+1}] {e}")
             if attempt < 3:
                 time.sleep(wait)
+
+    # 重试用尽但最后一次下单结果未知：收尾再查一次单，订单在就如实返回
+    if is_order_post and ambiguous:
+        found, _ = _query_order_by_client_id(
+            str(base_params.get("symbol", "")), client_order_id)
+        if found is not None:
+            logger.warning(f"下单重试用尽后查单确认订单已存在 | "
+                           f"clientOrderId={client_order_id} | orderId={found.get('orderId')}")
+            return found
     return None
 
 
@@ -618,7 +696,9 @@ def calc_rsi_wilder(closes: list[float], period: int = 14) -> float | None:
         avg_gain = (avg_gain * (period - 1) + gains[i]) / period
         avg_loss = (avg_loss * (period - 1) + losses[i]) / period
     if avg_loss == 0:
-        return 100.0
+        # 全程只涨不跌 → 100；全程毫无涨跌（行情冻结/数据异常）→ 中性 50，
+        # 避免把“没动静”误判成超买去触发做空信号
+        return 100.0 if avg_gain > 0 else 50.0
     return round(100.0 - 100.0 / (1.0 + avg_gain / avg_loss), 2)
 
 
@@ -1475,6 +1555,37 @@ def check_doge():
     """DOGE 双周期 RSI：交易模式（默认）或仅预警模式"""
     global _doge_cooldown_until, _doge_last_known_pos
 
+    # 交易模式与 check_eth 同构：先看冷却、再查持仓，最后才拉 RSI。
+    # 旧版每轮先拉两条 K 线再判冷却，30~60 分钟冷却期里每 2 秒白拉
+    # 两次行情（浪费 API 权重）；现在冷却期直接跳过、连行情都不拉。
+    if DOGE_ENABLE_TRADE:
+        # ① 冷却期跳过
+        if _doge_cooldown_until and datetime.now() < _doge_cooldown_until:
+            return
+
+        # ② 被动检测止盈/止损是否已触发
+        pos = get_position(DOGE_SYMBOL)
+        if pos is None:
+            # 查询失败≠已平仓：绝不能据此撤单（会撤掉保护性止损），本轮跳过
+            logger.warning("DOGE 持仓查询失败，本轮跳过（不撤单、不更新持仓记忆）")
+            return
+        pos_amt, pos_entry, pos_pnl = pos
+        if _doge_last_known_pos != 0.0 and pos_amt == 0.0:
+            logger.info(f"DOGE 持仓归零检测：上轮={_doge_last_known_pos} → 本轮=0")
+            cancel_all_orders(DOGE_SYMBOL)
+            send_tg(
+                f"🔔 *DOGE 持仓平仓检测*\n"
+                f"上轮持仓: `{_doge_last_known_pos:.0f}`\n"
+                f"当前持仓: `0`\n"
+                f"原因: 止盈成交 / 止损触发 / 手动平仓\n"
+                f"🧹 已自动撤销残留挂单\n"
+                f"⏸️ 启动 {DOGE_SL_COOLDOWN//60} 分钟保护性冷却"
+            )
+            _doge_cooldown_until = datetime.now() + timedelta(seconds=DOGE_SL_COOLDOWN)
+            _doge_last_known_pos = 0.0
+            return
+        _doge_last_known_pos = pos_amt
+
     closes_fast = fetch_closes(DOGE_SYMBOL, DOGE_TF_FAST)
     closes_slow = fetch_closes(DOGE_SYMBOL, DOGE_TF_SLOW)
     if not closes_fast or not closes_slow:
@@ -1520,35 +1631,7 @@ def check_doge():
             print()
         return
 
-    # ───────── 自动交易模式 ─────────
-    # ① 冷却期跳过
-    if _doge_cooldown_until and datetime.now() < _doge_cooldown_until:
-        print(" (冷却中)")
-        return
-
-    # ② 被动检测止盈/止损是否已触发
-    pos = get_position(DOGE_SYMBOL)
-    if pos is None:
-        # 查询失败≠已平仓：绝不能据此撤单（会撤掉保护性止损），本轮跳过
-        logger.warning("DOGE 持仓查询失败，本轮跳过（不撤单、不更新持仓记忆）")
-        return
-    pos_amt, pos_entry, pos_pnl = pos
-    if _doge_last_known_pos != 0.0 and pos_amt == 0.0:
-        logger.info(f"DOGE 持仓归零检测：上轮={_doge_last_known_pos} → 本轮=0")
-        cancel_all_orders(DOGE_SYMBOL)
-        send_tg(
-            f"🔔 *DOGE 持仓平仓检测*\n"
-            f"上轮持仓: `{_doge_last_known_pos:.0f}`\n"
-            f"当前持仓: `0`\n"
-            f"原因: 止盈成交 / 止损触发 / 手动平仓\n"
-            f"🧹 已自动撤销残留挂单\n"
-            f"⏸️ 启动 {DOGE_SL_COOLDOWN//60} 分钟保护性冷却"
-        )
-        _doge_cooldown_until = datetime.now() + timedelta(seconds=DOGE_SL_COOLDOWN)
-        _doge_last_known_pos = 0.0
-        return
-    _doge_last_known_pos = pos_amt
-
+    # ───────── 自动交易模式（冷却与持仓已在函数开头处理）─────────
     has_long  = pos_amt >  0.5     # DOGE 数量精度通常为 0，最小 1 DOGE，0.5 作 dust 阈值
     has_short = pos_amt < -0.5
 
@@ -1859,6 +1942,28 @@ def _shutdown_gracefully():
 
 
 # ══════════════════════════════════════════════════════════════════════
+#  🔕 主循环异常告警限流
+# ══════════════════════════════════════════════════════════════════════
+# 持久性故障（如接口返回结构变化）会让主循环每轮都抛同一异常：旧版每轮
+# 都推一条 TG，十几秒一条，刷屏到用户把机器人静音为止。现同一异常
+# 30 分钟内只推一次（日志每轮照记），异常内容变化则立即推新告警。
+LOOP_ERROR_ALERT_INTERVAL = 1800
+_loop_error_last_msg: str = ""
+_loop_error_last_alert_ts: float = 0.0
+
+
+def _should_alert_loop_error(msg: str) -> bool:
+    """主循环异常是否值得推 TG：新异常立即推，同异常 30 分钟内只推一次。"""
+    global _loop_error_last_msg, _loop_error_last_alert_ts
+    now = time.time()
+    if msg != _loop_error_last_msg or now - _loop_error_last_alert_ts >= LOOP_ERROR_ALERT_INTERVAL:
+        _loop_error_last_msg = msg
+        _loop_error_last_alert_ts = now
+        return True
+    return False
+
+
+# ══════════════════════════════════════════════════════════════════════
 #  🚀 主循环
 # ══════════════════════════════════════════════════════════════════════
 def run():
@@ -1959,7 +2064,11 @@ def run():
         except Exception as e:
             print(f"  ❌ 主循环异常: {e}")
             logger.exception(f"主循环异常: {e}")
-            send_tg(f"⚠️ *主循环异常*\n`{e}`\n{now_str()}")
+            # 同一异常 30 分钟内只推一次 TG（日志每轮照记），防刷屏
+            if _should_alert_loop_error(str(e)):
+                send_tg(f"⚠️ *主循环异常*\n`{e}`\n"
+                        f"（同类异常 {LOOP_ERROR_ALERT_INTERVAL // 60} 分钟内不再重复提醒，详见日志）\n"
+                        f"{now_str()}")
             _sleep_interruptible(15)
 
 
