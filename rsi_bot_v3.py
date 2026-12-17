@@ -32,6 +32,8 @@
 ║   · 24 小时心跳播报（含 BTC/ETH/DOGE 三仓状态）                         ║
 ║   · 签名请求重试+退避（5xx/429/418 分级处理），失败原因落盘               ║
 ║   · 下单幂等保护：结果未知时先查单再决定重发，防断网重试重复开仓          ║
+║   · 反手安全：平仓确认成功前不撤原止盈/止损，平后验平仓再开新仓          ║
+║   · 响应解析防御：接口结构异常按查询失败处理，不抛错中断挂单流程          ║
 ║   · 服务器时间同步（启动+每小时，-1021 自动校时重试）                       ║
 ║   · 启动配置校验（密钥/参数不合理直接说清并退出）                           ║
 ║   · 模拟模式 dry-run（DRY_RUN=1：真实行情+模拟成交，签名请求硬拦截）       ║
@@ -329,7 +331,7 @@ def _query_order_by_client_id(symbol: str, client_order_id: str) -> tuple[dict |
     res = signed_request("GET", "/fapi/v1/order",
                          {"symbol": symbol, "origClientOrderId": client_order_id},
                          quiet=True)
-    if res and res.get("orderId"):
+    if isinstance(res, dict) and res.get("orderId"):
         return res, False
     return None, ("-2013" in _last_api_error)
 
@@ -493,8 +495,8 @@ def public_get(endpoint: str, params: dict = None) -> list | dict | None:
 
 
 def is_order_ok(res: dict | None) -> bool:
-    """严格判断订单是否真正成功"""
-    if not res or not res.get("orderId"):
+    """严格判断订单是否真正成功（响应结构异常一律按失败处理，绝不抛错）"""
+    if not isinstance(res, dict) or not res.get("orderId"):
         return False
     return res.get("status", "") in ("NEW", "FILLED", "PARTIALLY_FILLED")
 
@@ -602,19 +604,27 @@ def init():
     global _DOGE_QTY_PREC, _DOGE_PRICE_PREC
 
     info = public_get("/fapi/v1/exchangeInfo")
-    if info:
-        for s in info["symbols"]:
-            if s["symbol"] == BTC_SYMBOL:
-                _BTC_QTY_PREC   = s["quantityPrecision"]
-                _BTC_PRICE_PREC = s["pricePrecision"]
+    symbols = info.get("symbols") if isinstance(info, dict) else None
+    if isinstance(symbols, list):
+        for s in symbols:
+            if not isinstance(s, dict):
+                continue
+            try:
+                qty_prec   = int(s["quantityPrecision"])
+                price_prec = int(s["pricePrecision"])
+            except (TypeError, ValueError, KeyError):
+                continue
+            if s.get("symbol") == BTC_SYMBOL:
+                _BTC_QTY_PREC   = qty_prec
+                _BTC_PRICE_PREC = price_prec
                 print(f"  BTC 精度: qty={_BTC_QTY_PREC}, price={_BTC_PRICE_PREC}")
-            if s["symbol"] == ETH_SYMBOL:
-                _ETH_QTY_PREC   = s["quantityPrecision"]
-                _ETH_PRICE_PREC = s["pricePrecision"]
+            if s.get("symbol") == ETH_SYMBOL:
+                _ETH_QTY_PREC   = qty_prec
+                _ETH_PRICE_PREC = price_prec
                 print(f"  ETH 精度: qty={_ETH_QTY_PREC}, price={_ETH_PRICE_PREC}")
-            if s["symbol"] == DOGE_SYMBOL:
-                _DOGE_QTY_PREC   = s["quantityPrecision"]
-                _DOGE_PRICE_PREC = s["pricePrecision"]
+            if s.get("symbol") == DOGE_SYMBOL:
+                _DOGE_QTY_PREC   = qty_prec
+                _DOGE_PRICE_PREC = price_prec
                 print(f"  DOGE 精度: qty={_DOGE_QTY_PREC}, price={_DOGE_PRICE_PREC}")
     else:
         print("  ⚠️ 无法获取精度，使用默认值")
@@ -667,7 +677,15 @@ def init():
 def fetch_closes(symbol: str, interval: str, limit: int = RSI_KLINE_LIMIT) -> list[float] | None:
     data = public_get("/fapi/v1/klines",
                       {"symbol": symbol, "interval": interval, "limit": limit})
-    return [float(b[4]) for b in data] if data else None
+    if not data:
+        return None
+    try:
+        return [float(b[4]) for b in data]
+    except (TypeError, ValueError, IndexError, KeyError):
+        # K 线结构异常（接口变更/脏数据）按取不到行情处理：本轮跳过，
+        # 绝不让解析异常冒泡打断开仓中途的止盈/止损挂单
+        logger.warning(f"K 线数据结构异常，跳过本轮 | {symbol} {interval}")
+        return None
 
 
 def fetch_ohlcv(symbol: str, interval: str, limit: int = RSI_KLINE_LIMIT):
@@ -676,11 +694,15 @@ def fetch_ohlcv(symbol: str, interval: str, limit: int = RSI_KLINE_LIMIT):
                       {"symbol": symbol, "interval": interval, "limit": limit})
     if not data:
         return None, None, None
-    return (
-        [float(b[2]) for b in data],
-        [float(b[3]) for b in data],
-        [float(b[4]) for b in data],
-    )
+    try:
+        return (
+            [float(b[2]) for b in data],
+            [float(b[3]) for b in data],
+            [float(b[4]) for b in data],
+        )
+    except (TypeError, ValueError, IndexError, KeyError):
+        logger.warning(f"K 线数据结构异常，ATR 本轮不可用 | {symbol} {interval}")
+        return None, None, None
 
 
 def calc_rsi_wilder(closes: list[float], period: int = 14) -> float | None:
@@ -718,7 +740,9 @@ def calc_rsi_ema(closes: list[float], period: int = 14) -> float | None:
 
 
 def calc_atr(highs, lows, closes, period: int = 14) -> float | None:
-    if not highs or len(closes) < period + 1:
+    if not highs or not lows or not closes:
+        return None
+    if len(highs) != len(lows) or len(highs) != len(closes) or len(closes) < period + 1:
         return None
     trs = [
         max(highs[i] - lows[i],
@@ -731,7 +755,14 @@ def calc_atr(highs, lows, closes, period: int = 14) -> float | None:
 
 def get_mark_price(symbol: str) -> float | None:
     data = public_get("/fapi/v1/premiumIndex", {"symbol": symbol})
-    return float(data["markPrice"]) if data else None
+    if not data:
+        return None
+    try:
+        price = float(data["markPrice"])
+    except (TypeError, ValueError, KeyError):
+        logger.warning(f"标记价响应结构异常 | {symbol}")
+        return None
+    return price if price > 0 else None
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -922,15 +953,19 @@ def get_usdt_balance() -> float | None:
 
     旧版失败时返回 0.0：ETH/DOGE 会误报“余额不足”并进入 30 分钟冷却，
     一次网络抖动就可能错过整个信号窗口。调用方拿到 None 时应本轮跳过、
-    下轮重试，不发告警、不进冷却。
+    下轮重试，不发告警、不进冷却。响应结构异常（缺字段/非数字）同样
+    按查询失败返回 None，绝不抛错打断开仓中途的挂单流程。
     """
     if DRY_RUN:
         return _sim_balance
     data = signed_request("GET", "/fapi/v2/balance", quiet=True)
-    if data:
+    if isinstance(data, list):
         for a in data:
-            if a["asset"] == "USDT":
-                return float(a["availableBalance"])
+            if isinstance(a, dict) and a.get("asset") == "USDT":
+                try:
+                    return float(a["availableBalance"])
+                except (TypeError, ValueError, KeyError):
+                    break
     return None
 
 
@@ -942,17 +977,21 @@ def get_position(symbol: str) -> tuple[float, float, float] | None:
        （含保护性止损）并误发平仓通知，仓位裸奔；
     ② 空仓判断被污染 → 可能在已有仓位上重复开仓。
     调用方拿到 None 时必须本轮跳过：不更新持仓记忆、不撤单、不开仓。
+    响应结构异常（缺字段/非数字）同样按查询失败返回 None。
     """
     if DRY_RUN:
         return _sim_get_position(symbol)
     data = signed_request("GET", "/fapi/v2/positionRisk",
                           {"symbol": symbol}, quiet=True)
-    if data:
+    if isinstance(data, list):
         for p in data:
-            if p["symbol"] == symbol:
-                return (float(p["positionAmt"]),
-                        float(p["entryPrice"]),
-                        float(p["unRealizedProfit"]))
+            if isinstance(p, dict) and p.get("symbol") == symbol:
+                try:
+                    return (float(p["positionAmt"]),
+                            float(p["entryPrice"]),
+                            float(p["unRealizedProfit"]))
+                except (TypeError, ValueError, KeyError):
+                    break
     return None
 
 
@@ -963,8 +1002,13 @@ def get_fill_price(symbol: str, order_id: int) -> float:
         return float(order["avgPrice"]) if order else 0.0
     res = signed_request("GET", "/fapi/v1/order",
                          {"symbol": symbol, "orderId": order_id}, quiet=True)
-    if res and float(res.get("avgPrice", 0)) > 0:
-        return float(res["avgPrice"])
+    if isinstance(res, dict):
+        try:
+            price = float(res.get("avgPrice", 0))
+        except (TypeError, ValueError):
+            return 0.0
+        if price > 0:
+            return price
     return 0.0
 
 
@@ -973,8 +1017,10 @@ def get_open_orders(symbol: str) -> list[dict] | None:
     心跳据此显示“查询失败”而不是误报“无止损单”）。"""
     if DRY_RUN:
         return _sim_open_orders(symbol)
-    return signed_request("GET", "/fapi/v1/openOrders",
+    data = signed_request("GET", "/fapi/v1/openOrders",
                           {"symbol": symbol}, quiet=True)
+    # 响应不是列表（结构异常）按查询失败处理，心跳会如实显示“查询失败”
+    return data if isinstance(data, list) else None
 
 
 def cancel_all_orders(symbol: str):
@@ -1371,20 +1417,41 @@ def check_eth():
 
 
 def _eth_reverse(pos_amt: float, pos_pnl: float, new_direction: str, rsi: float):
-    """ETH 反手：先市价平旧仓，成功后再开新仓（新仓不重置冷却计时）"""
+    """ETH 反手：先市价平旧仓、确认平干净后再开新仓（新仓不重置冷却计时）。
+
+    顺序要点：旧仓的止盈/止损挂单在平仓确认成功之前绝不撤销——旧版先撤单
+    再平仓，平仓一旦失败，仓位就失去全部自动保护裸奔。现在先 reduceOnly
+    平仓，成功后才撤残单；平仓失败或平后仍有残仓/持仓未知时中止开新仓，
+    原止盈/止损继续保护残仓。
+    """
     global _eth_last_known_pos
 
     has_long  = pos_amt > 0
     close_side = "SELL" if has_long else "BUY"
-    cancel_all_orders(ETH_SYMBOL)
     close_res = place_market(ETH_SYMBOL, close_side,
                              fmt_qty(abs(pos_amt), _ETH_QTY_PREC),
                              reduce_only=True)
     if not is_order_ok(close_res):
-        send_tg(f"🚨 *ETH 反手平仓失败，中止开仓！*\n原因: `{_last_api_error}`\n时间: {now_str()}")
-        logger.error(f"ETH 反手平仓失败 | 原因={_last_api_error} | 响应={close_res}")
+        send_tg(f"🚨 *ETH 反手平仓失败，中止开仓！*\n原止盈/止损未撤销，仓位仍受保护\n原因: `{_last_api_error}`\n时间: {now_str()}")
+        logger.error(f"ETH 反手平仓失败（原挂单保留） | 原因={_last_api_error} | 响应={close_res}")
         return
 
+    # 平仓已受理：确认真的平干净了再撤残单、开新仓。市价单可能部分成交，
+    # 残仓还在时叠加新仓会净额打架；持仓查不到时更不能假设已平仓。
+    time.sleep(1)
+    pos_after = get_position(ETH_SYMBOL)
+    if pos_after is None:
+        send_tg(f"🚨 *ETH 反手后持仓未知，中止开新仓！*\n平仓已受理但持仓查询失败，原挂单未撤销，请人工核对\n时间: {now_str()}")
+        logger.error("ETH 反手平仓后持仓查询失败，中止开新仓（原挂单保留）")
+        return
+    residual = pos_after[0]
+    if abs(residual) > 0.001:
+        _eth_last_known_pos = residual
+        send_tg(f"🚨 *ETH 反手未平干净，中止开新仓！*\n残仓: `{residual:.4f}` ETH，原止盈/止损未撤销，仓位仍受保护\n时间: {now_str()}")
+        logger.error(f"ETH 反手平仓后仍有残仓={residual:.4f}，中止开新仓（原挂单保留）")
+        return
+
+    cancel_all_orders(ETH_SYMBOL)
     send_tg(
         f"🔄 *ETH 反手平旧仓*\n"
         f"旧方向: {'多' if has_long else '空'} | 浮盈: `{pos_pnl:+.2f}` USDT\n"
@@ -1392,7 +1459,7 @@ def _eth_reverse(pos_amt: float, pos_pnl: float, new_direction: str, rsi: float)
     )
     logger.info(f"ETH 反手平仓成功 | 旧持仓={pos_amt:.4f}")
     _eth_last_known_pos = 0.0
-    time.sleep(2)
+    time.sleep(1)
 
     # 反手开仓，标记 is_reversal=True 避免冷却被重置为30分钟
     _eth_open(new_direction, rsi, is_reversal=True)
@@ -1662,20 +1729,38 @@ def check_doge():
 
 def _doge_reverse(pos_amt: float, pos_pnl: float, new_direction: str,
                   rsi_fast: float, rsi_slow: float):
-    """DOGE 反手：先市价平旧仓，成功后再开新仓（新仓不重置冷却计时）"""
+    """DOGE 反手：先市价平旧仓、确认平干净后再开新仓（新仓不重置冷却计时）。
+
+    与 ETH 一致：旧仓止盈/止损在平仓确认成功之前绝不撤销，平仓失败或
+    平后仍有残仓/持仓未知时中止开新仓，原挂单继续保护残仓。
+    """
     global _doge_last_known_pos
 
     has_long   = pos_amt > 0
     close_side = "SELL" if has_long else "BUY"
-    cancel_all_orders(DOGE_SYMBOL)
     close_res = place_market(DOGE_SYMBOL, close_side,
                              fmt_qty(abs(pos_amt), _DOGE_QTY_PREC),
                              reduce_only=True)
     if not is_order_ok(close_res):
-        send_tg(f"🚨 *DOGE 反手平仓失败，中止开仓！*\n原因: `{_last_api_error}`\n时间: {now_str()}")
-        logger.error(f"DOGE 反手平仓失败 | 原因={_last_api_error} | 响应={close_res}")
+        send_tg(f"🚨 *DOGE 反手平仓失败，中止开仓！*\n原止盈/止损未撤销，仓位仍受保护\n原因: `{_last_api_error}`\n时间: {now_str()}")
+        logger.error(f"DOGE 反手平仓失败（原挂单保留） | 原因={_last_api_error} | 响应={close_res}")
         return
 
+    # 平仓已受理：确认真的平干净了再撤残单、开新仓（防部分成交残仓叠新仓）
+    time.sleep(1)
+    pos_after = get_position(DOGE_SYMBOL)
+    if pos_after is None:
+        send_tg(f"🚨 *DOGE 反手后持仓未知，中止开新仓！*\n平仓已受理但持仓查询失败，原挂单未撤销，请人工核对\n时间: {now_str()}")
+        logger.error("DOGE 反手平仓后持仓查询失败，中止开新仓（原挂单保留）")
+        return
+    residual = pos_after[0]
+    if abs(residual) > 0.5:
+        _doge_last_known_pos = residual
+        send_tg(f"🚨 *DOGE 反手未平干净，中止开新仓！*\n残仓: `{residual:.0f}` DOGE，原止盈/止损未撤销，仓位仍受保护\n时间: {now_str()}")
+        logger.error(f"DOGE 反手平仓后仍有残仓={residual:.0f}，中止开新仓（原挂单保留）")
+        return
+
+    cancel_all_orders(DOGE_SYMBOL)
     send_tg(
         f"🔄 *DOGE 反手平旧仓*\n"
         f"旧方向: {'多' if has_long else '空'} | 浮盈: `{pos_pnl:+.2f}` USDT\n"
@@ -1683,7 +1768,7 @@ def _doge_reverse(pos_amt: float, pos_pnl: float, new_direction: str,
     )
     logger.info(f"DOGE 反手平仓成功 | 旧持仓={pos_amt:.0f}")
     _doge_last_known_pos = 0.0
-    time.sleep(2)
+    time.sleep(1)
 
     _doge_open(new_direction, rsi_fast, rsi_slow, is_reversal=True)
 
@@ -1852,8 +1937,11 @@ def maybe_heartbeat():
     else:
         eth_sl_info = "⚠️ 无止损单"
         for o in eth_orders:
-            if o["type"] == "STOP_MARKET":
-                eth_sl_info = f"止损 @ `{float(o['stopPrice']):.2f}`"
+            if isinstance(o, dict) and o.get("type") == "STOP_MARKET":
+                try:
+                    eth_sl_info = f"止损 @ `{float(o.get('stopPrice')):.2f}`"
+                except (TypeError, ValueError):
+                    eth_sl_info = "止损单已挂（触发价未知）"
                 break
     if eth_pos_data is None:
         eth_amt = None
@@ -1876,8 +1964,11 @@ def maybe_heartbeat():
         else:
             doge_sl_info = "⚠️ 无止损单"
             for o in doge_orders:
-                if o["type"] == "STOP_MARKET":
-                    doge_sl_info = f"止损 @ `{float(o['stopPrice']):.5f}`"
+                if isinstance(o, dict) and o.get("type") == "STOP_MARKET":
+                    try:
+                        doge_sl_info = f"止损 @ `{float(o.get('stopPrice')):.5f}`"
+                    except (TypeError, ValueError):
+                        doge_sl_info = "止损单已挂（触发价未知）"
                     break
         if doge_pos_data is None:
             doge_pos = "⚠️ 持仓查询失败"
