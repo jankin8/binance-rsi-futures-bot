@@ -33,6 +33,8 @@
 ║   · 签名请求重试+退避（5xx/429/418 分级处理），失败原因落盘               ║
 ║   · 下单幂等保护：结果未知时先查单再决定重发，防断网重试重复开仓          ║
 ║   · 反手安全：平仓确认成功前不撤原止盈/止损，平后验平仓再开新仓          ║
+║   · 防多开复查：三币种下单前最后一刻再确认持仓，未知不开、已有仓不叠加    ║
+║   · 失败冷却：开仓/反手失败进 5 分钟冷却，持久性拒单不刷屏不锤接口       ║
 ║   · 响应解析防御：接口结构异常按查询失败处理，不抛错中断挂单流程          ║
 ║   · 服务器时间同步（启动+每小时，-1021 自动校时重试）                       ║
 ║   · 启动配置校验（密钥/参数不合理直接说清并退出）                           ║
@@ -181,6 +183,7 @@ _DOGE_PRICE_PREC = 5
 POLL_INTERVAL    = 2              # 主循环轮询间隔（秒），与 BTC 原版一致
 RSI_KLINE_LIMIT  = 250            # 拉取 K 线数量
 HEARTBEAT_HOURS  = 24             # 心跳间隔（小时）
+OPEN_FAIL_COOLDOWN = 300          # 开仓/反手失败后冷却（秒）：持久性拒单时防每轮刷屏重试
 
 # ══════════════════════════════════════════════════════════════════════
 #  📝 日志
@@ -1208,8 +1211,11 @@ def _btc_open(side: str, rsi: float):
     # ③ 市价开仓
     order_res = place_market(BTC_SYMBOL, side, final_qty_s)
     if not is_order_ok(order_res):
-        send_tg(f"❌ *BTC 开单失败*\nRSI={rsi:.1f} | 原因: `{_last_api_error}`")
+        send_tg(f"❌ *BTC 开单失败*\nRSI={rsi:.1f} | 原因: `{_last_api_error}`\n⏸️ {OPEN_FAIL_COOLDOWN//60} 分钟后重试")
         logger.error(f"BTC 开单失败 | 原因={_last_api_error} | 响应={order_res}")
+        # 失败必须进冷却：持久性拒单（保证金不足/名义太小/密钥失效等）下，
+        # 不冷却会在每轮轮询（2 秒）重复下单+刷屏 TG，还锤接口权重
+        _btc_cooldown_until = datetime.now() + timedelta(seconds=OPEN_FAIL_COOLDOWN)
         return
 
     logger.info(f"BTC 开单成功 | orderId={order_res.get('orderId')}")
@@ -1301,11 +1307,15 @@ def check_btc():
     pos_amt = pos[0]
     if _btc_last_known_pos != 0.0 and pos_amt == 0.0:
         logger.info(f"BTC 持仓归零检测：上轮={_btc_last_known_pos} → 本轮=0")
+        # 与 ETH/DOGE 对齐：仓位已归零，撤掉残留止盈单，避免留下孤儿单
+        # （reduceOnly 孤儿单会在日后手动开仓时误平新仓）
+        cancel_all_orders(BTC_SYMBOL)
         send_tg(
             f"🔔 *BTC 持仓平仓检测*\n"
             f"上轮持仓: `{_btc_last_known_pos}`\n"
             f"当前持仓: `0`\n"
             f"原因: 止盈成交 / 止损触发 / 手动平仓\n"
+            f"🧹 已自动撤销残留挂单\n"
             f"⏸️ 启动 {BTC_SL_COOLDOWN//60} 分钟保护性冷却"
         )
         _btc_cooldown_until = datetime.now() + timedelta(seconds=BTC_SL_COOLDOWN)
@@ -1424,7 +1434,7 @@ def _eth_reverse(pos_amt: float, pos_pnl: float, new_direction: str, rsi: float)
     平仓，成功后才撤残单；平仓失败或平后仍有残仓/持仓未知时中止开新仓，
     原止盈/止损继续保护残仓。
     """
-    global _eth_last_known_pos
+    global _eth_last_known_pos, _eth_cooldown_until
 
     has_long  = pos_amt > 0
     close_side = "SELL" if has_long else "BUY"
@@ -1432,8 +1442,10 @@ def _eth_reverse(pos_amt: float, pos_pnl: float, new_direction: str, rsi: float)
                              fmt_qty(abs(pos_amt), _ETH_QTY_PREC),
                              reduce_only=True)
     if not is_order_ok(close_res):
-        send_tg(f"🚨 *ETH 反手平仓失败，中止开仓！*\n原止盈/止损未撤销，仓位仍受保护\n原因: `{_last_api_error}`\n时间: {now_str()}")
+        send_tg(f"🚨 *ETH 反手平仓失败，中止开仓！*\n原止盈/止损未撤销，仓位仍受保护\n原因: `{_last_api_error}`\n⏸️ {OPEN_FAIL_COOLDOWN//60} 分钟后重试\n时间: {now_str()}")
         logger.error(f"ETH 反手平仓失败（原挂单保留） | 原因={_last_api_error} | 响应={close_res}")
+        # 失败进冷却：不冷却会在每轮轮询重复平仓+刷屏 TG（信号未变时尤其明显）
+        _eth_cooldown_until = datetime.now() + timedelta(seconds=OPEN_FAIL_COOLDOWN)
         return
 
     # 平仓已受理：确认真的平干净了再撤残单、开新仓。市价单可能部分成交，
@@ -1443,12 +1455,14 @@ def _eth_reverse(pos_amt: float, pos_pnl: float, new_direction: str, rsi: float)
     if pos_after is None:
         send_tg(f"🚨 *ETH 反手后持仓未知，中止开新仓！*\n平仓已受理但持仓查询失败，原挂单未撤销，请人工核对\n时间: {now_str()}")
         logger.error("ETH 反手平仓后持仓查询失败，中止开新仓（原挂单保留）")
+        _eth_cooldown_until = datetime.now() + timedelta(seconds=OPEN_FAIL_COOLDOWN)
         return
     residual = pos_after[0]
     if abs(residual) > 0.001:
         _eth_last_known_pos = residual
         send_tg(f"🚨 *ETH 反手未平干净，中止开新仓！*\n残仓: `{residual:.4f}` ETH，原止盈/止损未撤销，仓位仍受保护\n时间: {now_str()}")
         logger.error(f"ETH 反手平仓后仍有残仓={residual:.4f}，中止开新仓（原挂单保留）")
+        _eth_cooldown_until = datetime.now() + timedelta(seconds=OPEN_FAIL_COOLDOWN)
         return
 
     cancel_all_orders(ETH_SYMBOL)
@@ -1512,19 +1526,35 @@ def _eth_open(direction: str, rsi: float, is_reversal: bool = False):
         logger.warning(f"ETH 计算数量为0 | 名义={ETH_TRADE_USDT} | 价={price}")
         return
 
-    # ③ 取消旧挂单，市价开仓
+    # ③ 防多开复查（与 BTC 对齐）：check 阶段的持仓快照到真正下单之间隔着
+    #    余额/价格查询，期间持仓可能变化（手动开仓、残仓浮现等）；下单前
+    #    最后一刻再确认——持仓未知不开、已有仓位不叠加（反向仓位叠加会净额打架）
+    pos_now = get_position(ETH_SYMBOL)
+    if pos_now is None:
+        logger.warning("ETH 开仓前持仓复查失败，本轮跳过开仓（持仓未知，不冒重复开仓风险）")
+        return
+    if abs(pos_now[0]) > 0.001:
+        send_tg(f"🛡️ *ETH 防爆拦截*\nRSI={rsi:.2f} 触发，但复查发现已有持仓 `{pos_now[0]:.4f}`，拦截多开")
+        logger.warning(f"ETH 防爆拦截 | RSI={rsi} | 复查持仓={pos_now[0]:.4f}")
+        _eth_last_known_pos = pos_now[0]
+        _eth_cooldown_until = datetime.now() + timedelta(seconds=ETH_TRADE_COOLDOWN)
+        return
+
+    # ④ 取消旧挂单，市价开仓
     cancel_all_orders(ETH_SYMBOL)
     order_res = place_market(ETH_SYMBOL, side, qty_s)
     if not is_order_ok(order_res):
-        send_tg(f"❌ *ETH 开单失败*\nRSI={rsi:.2f} | 原因: `{_last_api_error}`")
+        send_tg(f"❌ *ETH 开单失败*\nRSI={rsi:.2f} | 原因: `{_last_api_error}`\n⏸️ {OPEN_FAIL_COOLDOWN//60} 分钟后重试")
         logger.error(f"ETH 开单失败 | 原因={_last_api_error} | 响应={order_res}")
+        # 失败进冷却：持久性拒单下不冷却会每轮重复下单+刷屏 TG
+        _eth_cooldown_until = datetime.now() + timedelta(seconds=OPEN_FAIL_COOLDOWN)
         return
 
     logger.info(f"ETH 开单成功 | orderId={order_res.get('orderId')}")
 
     # —— 开仓已成功，自此仓位一定保留，下面 TP/SL 全部为“尽力而为” ——
 
-    # ④ 获取真实成交价
+    # ⑤ 获取真实成交价
     time.sleep(1)
     fill_price = get_fill_price(ETH_SYMBOL, order_res["orderId"])
     if fill_price <= 0:
@@ -1540,12 +1570,12 @@ def _eth_open(direction: str, rsi: float, is_reversal: bool = False):
     if tp_qty_s != qty_s:
         logger.info(f"ETH 部分成交 | 请求={qty_s} 实际持仓={eth_pos_amt} | 止盈按 {tp_qty_s} 挂单")
 
-    # ⑤ 计算止盈价（±0.5%，与 BTC 一致）
+    # ⑥ 计算止盈价（±0.5%，与 BTC 一致）
     tp_price   = (fill_price * (1 + ETH_TAKE_PROFIT_PCT) if direction == "long"
                   else fill_price * (1 - ETH_TAKE_PROFIT_PCT))
     tp_price_s = fmt_price(tp_price, _ETH_PRICE_PREC)
 
-    # ⑥ 挂止盈限价单（3次重试，失败→仅告警、仓位保留、继续挂止损）
+    # ⑦ 挂止盈限价单（3次重试，失败→仅告警、仓位保留、继续挂止损）
     tp_ok     = False
     tp_status = ""
     for attempt in range(ETH_MAX_TP_RETRY):
@@ -1565,14 +1595,14 @@ def _eth_open(direction: str, rsi: float, is_reversal: bool = False):
         logger.error(f"ETH 止盈全部失败 | 原因={_last_api_error}（仓位保留）")
         send_tg(f"⚠️ *ETH 止盈缺失*\n仓位 `{tp_qty_s}` ETH 已开但止盈未挂上，仓位保留\n原因: `{_last_api_error}`\n{now_str()}")
 
-    # ⑦ 挂 ATR 动态止损（失败→记录真因+告警、仓位保留，绝不平仓）
+    # ⑧ 挂 ATR 动态止损（失败→记录真因+告警、仓位保留，绝不平仓）
     sl_ok, sl_status = place_atr_stop_loss(
         ETH_SYMBOL, "ETH", tp_side, direction, fill_price, tp_qty_s,
         ETH_ATR_PERIOD, ETH_SL_ATR_MULT, ETH_SL_MIN_PCT, ETH_SL_MAX_PCT,
         _ETH_PRICE_PREC, ETH_INTERVAL, ETH_MAX_TP_RETRY,
     )
 
-    # ⑧ 推送战报
+    # ⑨ 推送战报
     margin_used = (qty_f * fill_price) / ETH_LEVERAGE
     msg = (
         f"{'🚀' if direction == 'long' else '🔻'} *ETH 战报*\n"
@@ -1591,7 +1621,7 @@ def _eth_open(direction: str, rsi: float, is_reversal: bool = False):
     logger.info(f"ETH 开仓完成 | {dir_label} @ {fill_price:.2f} | 止盈成功={tp_ok} | 止损成功={sl_ok}")
     print(f"  [ETH] ✅ {dir_label} @ {fill_price:.2f}（止盈={tp_ok} 止损={sl_ok}）")
 
-    # ⑨ 更新冷却状态（反手开仓时跳过，避免双重冷却；持仓记实际成交量）
+    # ⑩ 更新冷却状态（反手开仓时跳过，避免双重冷却；持仓记实际成交量）
     held_f = abs(eth_pos_amt) if abs(eth_pos_amt) > 0 else qty_f
     _eth_last_known_pos = held_f if direction == "long" else -held_f
     if not is_reversal:
@@ -1734,7 +1764,7 @@ def _doge_reverse(pos_amt: float, pos_pnl: float, new_direction: str,
     与 ETH 一致：旧仓止盈/止损在平仓确认成功之前绝不撤销，平仓失败或
     平后仍有残仓/持仓未知时中止开新仓，原挂单继续保护残仓。
     """
-    global _doge_last_known_pos
+    global _doge_last_known_pos, _doge_cooldown_until
 
     has_long   = pos_amt > 0
     close_side = "SELL" if has_long else "BUY"
@@ -1742,8 +1772,10 @@ def _doge_reverse(pos_amt: float, pos_pnl: float, new_direction: str,
                              fmt_qty(abs(pos_amt), _DOGE_QTY_PREC),
                              reduce_only=True)
     if not is_order_ok(close_res):
-        send_tg(f"🚨 *DOGE 反手平仓失败，中止开仓！*\n原止盈/止损未撤销，仓位仍受保护\n原因: `{_last_api_error}`\n时间: {now_str()}")
+        send_tg(f"🚨 *DOGE 反手平仓失败，中止开仓！*\n原止盈/止损未撤销，仓位仍受保护\n原因: `{_last_api_error}`\n⏸️ {OPEN_FAIL_COOLDOWN//60} 分钟后重试\n时间: {now_str()}")
         logger.error(f"DOGE 反手平仓失败（原挂单保留） | 原因={_last_api_error} | 响应={close_res}")
+        # 失败进冷却：不冷却会在每轮轮询重复平仓+刷屏 TG（信号未变时尤其明显）
+        _doge_cooldown_until = datetime.now() + timedelta(seconds=OPEN_FAIL_COOLDOWN)
         return
 
     # 平仓已受理：确认真的平干净了再撤残单、开新仓（防部分成交残仓叠新仓）
@@ -1752,12 +1784,14 @@ def _doge_reverse(pos_amt: float, pos_pnl: float, new_direction: str,
     if pos_after is None:
         send_tg(f"🚨 *DOGE 反手后持仓未知，中止开新仓！*\n平仓已受理但持仓查询失败，原挂单未撤销，请人工核对\n时间: {now_str()}")
         logger.error("DOGE 反手平仓后持仓查询失败，中止开新仓（原挂单保留）")
+        _doge_cooldown_until = datetime.now() + timedelta(seconds=OPEN_FAIL_COOLDOWN)
         return
     residual = pos_after[0]
     if abs(residual) > 0.5:
         _doge_last_known_pos = residual
         send_tg(f"🚨 *DOGE 反手未平干净，中止开新仓！*\n残仓: `{residual:.0f}` DOGE，原止盈/止损未撤销，仓位仍受保护\n时间: {now_str()}")
         logger.error(f"DOGE 反手平仓后仍有残仓={residual:.0f}，中止开新仓（原挂单保留）")
+        _doge_cooldown_until = datetime.now() + timedelta(seconds=OPEN_FAIL_COOLDOWN)
         return
 
     cancel_all_orders(DOGE_SYMBOL)
@@ -1817,12 +1851,27 @@ def _doge_open(direction: str, rsi_fast: float, rsi_slow: float,
         print(f"  [DOGE] 计算数量为0（名义={DOGE_TRADE_USDT}，价={price}），跳过")
         return
 
-    # ③ 取消旧挂单，市价开仓
+    # ③ 防多开复查（与 BTC 对齐）：下单前最后一刻再确认持仓——未知不开、
+    #    已有仓位不叠加（反向仓位叠加会净额打架）
+    pos_now = get_position(DOGE_SYMBOL)
+    if pos_now is None:
+        logger.warning("DOGE 开仓前持仓复查失败，本轮跳过开仓（持仓未知，不冒重复开仓风险）")
+        return
+    if abs(pos_now[0]) > 0.5:
+        send_tg(f"🛡️ *DOGE 防爆拦截*\n15m RSI={rsi_fast:.2f} 1h RSI={rsi_slow:.2f} 触发，但复查发现已有持仓 `{pos_now[0]:.0f}`，拦截多开")
+        logger.warning(f"DOGE 防爆拦截 | 复查持仓={pos_now[0]:.0f}")
+        _doge_last_known_pos = pos_now[0]
+        _doge_cooldown_until = datetime.now() + timedelta(seconds=DOGE_TRADE_COOLDOWN)
+        return
+
+    # ④ 取消旧挂单，市价开仓
     cancel_all_orders(DOGE_SYMBOL)
     order_res = place_market(DOGE_SYMBOL, side, qty_s)
     if not is_order_ok(order_res):
-        send_tg(f"❌ *DOGE 开单失败*\n15m RSI={rsi_fast:.2f} 1h RSI={rsi_slow:.2f} | 原因: `{_last_api_error}`")
+        send_tg(f"❌ *DOGE 开单失败*\n15m RSI={rsi_fast:.2f} 1h RSI={rsi_slow:.2f} | 原因: `{_last_api_error}`\n⏸️ {OPEN_FAIL_COOLDOWN//60} 分钟后重试")
         logger.error(f"DOGE 开单失败 | 原因={_last_api_error} | 响应={order_res}")
+        # 失败进冷却：持久性拒单下不冷却会每轮重复下单+刷屏 TG
+        _doge_cooldown_until = datetime.now() + timedelta(seconds=OPEN_FAIL_COOLDOWN)
         return
 
     logger.info(f"DOGE 开单成功 | orderId={order_res.get('orderId')}")
@@ -1845,12 +1894,12 @@ def _doge_open(direction: str, rsi_fast: float, rsi_slow: float,
     if tp_qty_s != qty_s:
         logger.info(f"DOGE 部分成交 | 请求={qty_s} 实际持仓={doge_pos_amt} | 止盈按 {tp_qty_s} 挂单")
 
-    # ⑤ 止盈价
+    # ⑥ 止盈价
     tp_price   = (fill_price * (1 + DOGE_TAKE_PROFIT_PCT) if direction == "long"
                   else fill_price * (1 - DOGE_TAKE_PROFIT_PCT))
     tp_price_s = fmt_price(tp_price, _DOGE_PRICE_PREC)
 
-    # ⑥ 挂止盈限价单（失败→仅告警、仓位保留）
+    # ⑦ 挂止盈限价单（失败→仅告警、仓位保留）
     tp_ok     = False
     tp_status = ""
     for attempt in range(DOGE_MAX_TP_RETRY):
@@ -1869,14 +1918,14 @@ def _doge_open(direction: str, rsi_fast: float, rsi_slow: float,
         logger.error(f"DOGE 止盈全部失败 | 原因={_last_api_error}（仓位保留）")
         send_tg(f"⚠️ *DOGE 止盈缺失*\n仓位 `{tp_qty_s}` DOGE 已开但止盈未挂上，仓位保留\n原因: `{_last_api_error}`\n{now_str()}")
 
-    # ⑦ 挂 ATR 动态止损（失败→记录真因+告警、仓位保留）
+    # ⑧ 挂 ATR 动态止损（失败→记录真因+告警、仓位保留）
     sl_ok, sl_status = place_atr_stop_loss(
         DOGE_SYMBOL, "DOGE", tp_side, direction, fill_price, tp_qty_s,
         DOGE_ATR_PERIOD, DOGE_SL_ATR_MULT, DOGE_SL_MIN_PCT, DOGE_SL_MAX_PCT,
         _DOGE_PRICE_PREC, DOGE_TF_FAST, DOGE_MAX_TP_RETRY,
     )
 
-    # ⑧ 推送战报
+    # ⑨ 推送战报
     margin_used = (qty_f * fill_price) / DOGE_LEVERAGE
     msg = (
         f"{'🚀' if direction == 'long' else '🔻'} *DOGE 战报*\n"
@@ -1895,7 +1944,7 @@ def _doge_open(direction: str, rsi_fast: float, rsi_slow: float,
     logger.info(f"DOGE 开仓完成 | {dir_label} @ {fill_price:.5f} | 止盈成功={tp_ok} | 止损成功={sl_ok}")
     print(f"  [DOGE] ✅ {dir_label} @ {fill_price:.5f}（止盈={tp_ok} 止损={sl_ok}）")
 
-    # ⑨ 更新冷却状态（反手开仓时跳过，避免双重冷却；持仓记实际成交量）
+    # ⑩ 更新冷却状态（反手开仓时跳过，避免双重冷却；持仓记实际成交量）
     held_f = abs(doge_pos_amt) if abs(doge_pos_amt) > 0 else qty_f
     _doge_last_known_pos = held_f if direction == "long" else -held_f
     if not is_reversal:
