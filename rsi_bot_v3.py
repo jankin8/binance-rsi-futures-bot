@@ -36,6 +36,9 @@
 ║   · 防多开复查：三币种下单前最后一刻再确认持仓，未知不开、已有仓不叠加    ║
 ║   · 失败冷却：开仓/反手失败进 5 分钟冷却，持久性拒单不刷屏不锤接口       ║
 ║   · 响应解析防御：接口结构异常按查询失败处理，不抛错中断挂单流程          ║
+║   · 故障隔离：单标的检查异常只跳过它自己，不连累其他标的与心跳          ║
+║   · 行情新鲜度守卫：K 线过期（冻结/缓存旧数据）时本轮跳过，不按旧信号交易 ║
+║   · 公共接口限流冷却：行情接口 429/418 后全局暂停公共请求，不延长封禁     ║
 ║   · 服务器时间同步（启动+每小时，-1021 自动校时重试）                       ║
 ║   · 启动配置校验（密钥/参数不合理直接说清并退出）                           ║
 ║   · 模拟模式 dry-run（DRY_RUN=1：真实行情+模拟成交，签名请求硬拦截）       ║
@@ -477,13 +480,44 @@ def signed_request(method: str, endpoint: str, params: dict = None, quiet=False)
     return None
 
 
+# 公共接口限流冷却截止时刻（time.time() 基准）：429/418 后在此之前
+# 所有公共请求直接跳过、不再发出，避免主循环每 2 秒继续锤接口延长封禁
+_public_cooldown_until: float = 0.0
+
+
+def _public_cooldown_active(now: float | None = None) -> bool:
+    """公共接口是否处于限流冷却中（冷却期内不发任何公共请求）。"""
+    return (time.time() if now is None else now) < _public_cooldown_until
+
+
+def _set_public_cooldown(seconds: float, now: float | None = None):
+    """把公共接口冷却延长到 now+seconds（只延长、不缩短已有冷却）。"""
+    global _public_cooldown_until
+    base = time.time() if now is None else now
+    _public_cooldown_until = max(_public_cooldown_until, base + max(0.0, seconds))
+
+
 def public_get(endpoint: str, params: dict = None) -> list | dict | None:
-    """公共无签名行情接口（5xx/网络异常时退避重试一次，减少漏轮询）"""
+    """公共无签名行情接口（5xx/网络异常时退避重试一次，减少漏轮询）。
+
+    429/418 与签名请求同口径处理：按 Retry-After/退避进入全局冷却，
+    冷却期内后续公共请求直接返回 None 不再发出。旧版公共接口被限流时
+    只打印一行就返回，主循环每 2 秒照常重试，等于在 IP 封禁期持续
+    请求，只会延长封禁、连带拖累签名请求。
+    """
+    if _public_cooldown_active():
+        return None
     for attempt in range(2):
         try:
             r = requests.get(f"{BASE_URL}{endpoint}", params=params or {}, timeout=10)
             if r.status_code == 200:
                 return r.json()
+            if r.status_code in (429, 418):
+                wait = _backoff_seconds(r.status_code, attempt, _retry_after_seconds(r))
+                _set_public_cooldown(wait)
+                logger.warning(f"公共API {r.status_code} 限流，进入冷却 {wait:.0f}s | {endpoint}")
+                print(f"  [公共API {r.status_code}] 限流，冷却 {wait:.0f}s")
+                return None
             if r.status_code >= 500 and attempt == 0:
                 time.sleep(_backoff_seconds(r.status_code, attempt))
                 continue
@@ -677,10 +711,45 @@ def init():
 # ══════════════════════════════════════════════════════════════════════
 #  📊 行情 & 指标
 # ══════════════════════════════════════════════════════════════════════
+_INTERVAL_UNIT_MS = {"m": 60_000, "h": 3_600_000, "d": 86_400_000, "w": 604_800_000}
+
+
+def _interval_ms(interval: str) -> int | None:
+    """K 线周期字符串（如 15m / 1h）换算为毫秒；无法解析返回 None。"""
+    try:
+        return int(interval[:-1]) * _INTERVAL_UNIT_MS[interval[-1]]
+    except (TypeError, ValueError, KeyError, IndexError):
+        return None
+
+
+def _klines_fresh(data, interval: str, now_ms: int | None = None) -> bool:
+    """最后一根 K 线是否足够新（防拿过期行情算信号）。
+
+    交易所维护、代理缓存等情况下 klines 可能返回冻结的旧数据：RSI 会
+    停在历史极值上，机器人据此开仓等于按过期信号交易。判据：最后一根
+    K 线的开盘时刻距今不超过 2 个周期（当前形成中的一根 + 容错一根），
+    且不超前当前时间 1 个周期以上（防时钟/数据异常）。时间基准用经
+    服务器校正的 _now_ms()，本地时钟漂移不会误判。周期无法解析时不
+    拦截（自定义周期不因守卫失效）；开盘时刻无法解析按结构异常拦截。
+    """
+    step = _interval_ms(interval)
+    if step is None:
+        return True
+    try:
+        open_ms = int(data[-1][0])
+    except (TypeError, ValueError, IndexError, KeyError):
+        return False
+    now = _now_ms() if now_ms is None else now_ms
+    return (now - open_ms <= 2 * step) and (open_ms - now <= step)
+
+
 def fetch_closes(symbol: str, interval: str, limit: int = RSI_KLINE_LIMIT) -> list[float] | None:
     data = public_get("/fapi/v1/klines",
                       {"symbol": symbol, "interval": interval, "limit": limit})
     if not data:
+        return None
+    if not _klines_fresh(data, interval):
+        logger.warning(f"K 线数据已过期，跳过本轮 | {symbol} {interval}")
         return None
     try:
         return [float(b[4]) for b in data]
@@ -696,6 +765,9 @@ def fetch_ohlcv(symbol: str, interval: str, limit: int = RSI_KLINE_LIMIT):
     data = public_get("/fapi/v1/klines",
                       {"symbol": symbol, "interval": interval, "limit": limit})
     if not data:
+        return None, None, None
+    if not _klines_fresh(data, interval):
+        logger.warning(f"K 线数据已过期，ATR 本轮不可用 | {symbol} {interval}")
         return None, None, None
     try:
         return (
@@ -2103,6 +2175,29 @@ def _should_alert_loop_error(msg: str) -> bool:
     return False
 
 
+def _run_guarded(label: str, fn) -> bool:
+    """隔离运行一轮单标的检查：异常只影响该标的，不连累其他标的。
+
+    旧版主循环把 check_btc/check_eth/check_doge 串在同一个 try 里：
+    BTC 检查抛一次异常，ETH/DOGE 本轮就全部跳过；若异常是持久性的
+    （如某标的接口结构变化），另外两个标的的持仓监测、归零检测与
+    反手逻辑会一直陪绑停摆，直到故障标的被修好。现在每个标的单独
+    兜底：异常记日志（带堆栈）+ 按既有限流规则推 TG（告警带标的名，
+    同标的同异常 30 分钟只推一次），其余标的照常检查。返回是否成功。
+    """
+    try:
+        fn()
+        return True
+    except Exception as e:
+        print(f"  ❌ {label} 检查异常: {e}")
+        logger.exception(f"{label} 检查异常: {e}")
+        if _should_alert_loop_error(f"{label}: {e}"):
+            send_tg(f"⚠️ *{label} 检查异常*\n`{e}`\n"
+                    f"（其他标的检查不受影响；同类异常 {LOOP_ERROR_ALERT_INTERVAL // 60} 分钟内不再重复提醒，详见日志）\n"
+                    f"{now_str()}")
+        return False
+
+
 # ══════════════════════════════════════════════════════════════════════
 #  🚀 主循环
 # ══════════════════════════════════════════════════════════════════════
@@ -2182,10 +2277,12 @@ def run():
             ts = datetime.now().strftime("%H:%M:%S")
             print(f"\n[{ts}] ── 轮询开始 ──")
 
-            check_btc()
-            check_eth()
-            check_doge()
-            maybe_heartbeat()
+            # 单标的隔离：任一标的检查异常只跳过它自己，其他标的与
+            # 心跳照常运行（见 _run_guarded）
+            _run_guarded("BTC", check_btc)
+            _run_guarded("ETH", check_eth)
+            _run_guarded("DOGE", check_doge)
+            _run_guarded("心跳", maybe_heartbeat)
 
             # 每小时与服务器重新对时，抵消本地时钟漂移
             if time.time() - last_time_sync > 3600:

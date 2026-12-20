@@ -83,7 +83,11 @@ class TestMalformedMarketData(unittest.TestCase):
                 self.assertIsNone(bot.fetch_closes("ETHUSDT", "15m"), payload)
 
     def test_fetch_closes_valid(self):
-        rows = [["0", "10", "11", "9", "10.5"], ["0", "10", "12", "9", "11.5"]]
+        # 开盘时刻须足够新（行情新鲜度守卫会拦截过期 K 线，见
+        # test_polling_guards.py）：最后一根为当前形成中的一根
+        now_ms = bot._now_ms()
+        rows = [[str(now_ms - 900_000), "10", "11", "9", "10.5"],
+                [str(now_ms), "10", "12", "9", "11.5"]]
         with mock.patch.object(bot, "public_get", return_value=rows):
             self.assertEqual(bot.fetch_closes("ETHUSDT", "15m"), [10.5, 11.5])
 
