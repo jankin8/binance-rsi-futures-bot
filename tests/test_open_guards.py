@@ -40,6 +40,7 @@ class TestOpenFailureCooldown(unittest.TestCase):
         with mock.patch.object(bot, "get_position", return_value=(0.0, 0.0, 0.0)), \
              mock.patch.object(bot, "get_usdt_balance", return_value=1000.0), \
              mock.patch.object(bot, "get_mark_price", return_value=100000.0), \
+             mock.patch.object(bot, "cancel_all_orders", return_value=True), \
              mock.patch.object(bot, "place_market", return_value=None), \
              mock.patch.object(bot, "send_tg") as tg:
             bot._btc_open("BUY", 15.0)

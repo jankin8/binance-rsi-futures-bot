@@ -39,6 +39,8 @@
 ║   · 故障隔离：单标的检查异常只跳过它自己，不连累其他标的与心跳          ║
 ║   · 行情新鲜度守卫：K 线过期（冻结/缓存旧数据）时本轮跳过，不按旧信号交易 ║
 ║   · 公共接口限流冷却：行情接口 429/418 后全局暂停公共请求，不延长封禁     ║
+║   · 数值有限性防御：行情/余额/持仓中的 NaN/Inf 一律按查询失败处理       ║
+║   · 撤单结果如实处理：撤残单失败不误报已撤销，开新仓前撤单失败则中止   ║
 ║   · 服务器时间同步（启动+每小时，-1021 自动校时重试）                       ║
 ║   · 启动配置校验（密钥/参数不合理直接说清并退出）                           ║
 ║   · 模拟模式 dry-run（DRY_RUN=1：真实行情+模拟成交，签名请求硬拦截）       ║
@@ -538,6 +540,21 @@ def is_order_ok(res: dict | None) -> bool:
     return res.get("status", "") in ("NEW", "FILLED", "PARTIALLY_FILLED")
 
 
+def _finite_float(value) -> float | None:
+    """把接口字段转成有限浮点数；转不了或 NaN/Inf 一律返回 None。
+
+    float("NaN") / float("inf") 本身不会抛错，但 NaN 的一切比较都是
+    False：持仓量 NaN 会被“无仓”判断放行、余额 NaN 会绕过余额不足
+    检查、价格 NaN 会让数量计算抛错或算出垃圾值。把非有限数在解析
+    层就按“查询失败”挡下，调用方走既有的跳过/回退路径。
+    """
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
 def _tp_sl_qty_s(requested_f: float, held_f: float, qty_prec: int) -> str:
     """TP/SL 挂单数量（字符串）。
 
@@ -554,9 +571,13 @@ def _tp_sl_qty_s(requested_f: float, held_f: float, qty_prec: int) -> str:
 #  🔧 格式化工具
 # ══════════════════════════════════════════════════════════════════════
 def floor_qty(val: float, precision: int) -> float:
-    """截断数量（不四舍五入，防余额不足）"""
+    """截断数量（不四舍五入，防余额不足）；非有限输入返回 0，
+    让调用方走既有的“数量为 0 跳过”路径，而不是抛错打断流程。"""
+    v = _finite_float(val)
+    if v is None:
+        return 0.0
     factor = 10 ** precision
-    return math.floor(float(val) * factor) / factor
+    return math.floor(v * factor) / factor
 
 
 def fmt_qty(val: float, precision: int) -> str:
@@ -565,9 +586,12 @@ def fmt_qty(val: float, precision: int) -> str:
 
 
 def fmt_price(val: float, precision: int) -> str:
+    v = _finite_float(val)
+    if v is None:
+        v = 0.0
     if precision == 0:
-        return str(int(round(val)))
-    return f"{round(val, precision):.{precision}f}"
+        return str(int(round(v)))
+    return f"{round(v, precision):.{precision}f}"
 
 
 def now_str() -> str:
@@ -590,8 +614,8 @@ def validate_config() -> list[str]:
         problems.append("BINANCE_API_KEY 未设置（用环境变量或填入代码顶部配置区，见 .env.example）")
     if not DRY_RUN and not BINANCE_SECRET_KEY:
         problems.append("BINANCE_SECRET_KEY 未设置（用环境变量或填入代码顶部配置区，见 .env.example）")
-    if DRY_RUN and DRY_RUN_BALANCE <= 0:
-        problems.append(f"DRY_RUN_BALANCE={DRY_RUN_BALANCE} 必须大于 0")
+    if DRY_RUN and not (math.isfinite(DRY_RUN_BALANCE) and DRY_RUN_BALANCE > 0):
+        problems.append(f"DRY_RUN_BALANCE={DRY_RUN_BALANCE} 必须是大于 0 的有限数")
 
     for name, lev in (("BTC_LEVERAGE", BTC_LEVERAGE),
                       ("ETH_LEVERAGE", ETH_LEVERAGE),
@@ -629,6 +653,70 @@ def validate_config() -> list[str]:
         problems.append(f"POLL_INTERVAL={POLL_INTERVAL} 必须大于 0")
     if not (0 < RECV_WINDOW <= 60000):
         problems.append(f"RECV_WINDOW={RECV_WINDOW} 必须在 1~60000 之间（币安上限 60000）")
+
+    # RSI 阈值本身必须落在 0~100：写成 150 或负数时大小关系仍可能
+    # “成立”，但信号永远不会（或永远会）触发，属于带病运行
+    for name, v in (("BTC_RSI_BUY", BTC_RSI_BUY), ("BTC_RSI_SELL", BTC_RSI_SELL),
+                    ("ETH_RSI_OVERSELL", ETH_RSI_OVERSELL),
+                    ("ETH_RSI_OVERBUY", ETH_RSI_OVERBUY),
+                    ("DOGE_RSI_OB_FAST", DOGE_RSI_OB_FAST),
+                    ("DOGE_RSI_OB_SLOW", DOGE_RSI_OB_SLOW),
+                    ("DOGE_RSI_OS_FAST", DOGE_RSI_OS_FAST),
+                    ("DOGE_RSI_OS_SLOW", DOGE_RSI_OS_SLOW)):
+        if not (0 <= v <= 100):
+            problems.append(f"{name}={v} 必须在 0~100 之间")
+
+    # 指标周期至少为 2：周期 0 会让 RSI/ATR 除零抛错，周期 1 算出的
+    # RSI 退化为单根涨跌（恒 0/100），都不是可用配置
+    for name, p in (("ETH_RSI_PERIOD", ETH_RSI_PERIOD),
+                    ("ETH_ATR_PERIOD", ETH_ATR_PERIOD),
+                    ("DOGE_RSI_PERIOD", DOGE_RSI_PERIOD),
+                    ("DOGE_ATR_PERIOD", DOGE_ATR_PERIOD)):
+        if p < 2:
+            problems.append(f"{name}={p} 必须至少为 2")
+
+    # K 线条数必须够算指标（BTC 的 EMA RSI 固定周期 14）：条数不够时
+    # RSI 永远返回 None，机器人看似在跑、实际永远不交易
+    max_period = max(14, ETH_RSI_PERIOD, ETH_ATR_PERIOD,
+                     DOGE_RSI_PERIOD, DOGE_ATR_PERIOD)
+    if RSI_KLINE_LIMIT < max_period + 1:
+        problems.append(f"RSI_KLINE_LIMIT={RSI_KLINE_LIMIT} 太小：至少需要 "
+                        f"{max_period + 1} 根 K 线才能算出 RSI/ATR")
+
+    for tag, mult in (("ETH", ETH_SL_ATR_MULT), ("DOGE", DOGE_SL_ATR_MULT)):
+        if not (math.isfinite(mult) and mult > 0):
+            problems.append(f"{tag}_SL_ATR_MULT={mult} 必须是大于 0 的有限数")
+
+    # 挂单重试次数至少 1 次：0 次等于止盈永远不尝试挂单、还误报“连续失败”
+    for name, n in (("BTC_MAX_TP_RETRY", BTC_MAX_TP_RETRY),
+                    ("ETH_MAX_TP_RETRY", ETH_MAX_TP_RETRY),
+                    ("DOGE_MAX_TP_RETRY", DOGE_MAX_TP_RETRY)):
+        if n < 1:
+            problems.append(f"{name}={n} 必须至少为 1")
+
+    for name, s in (("BTC_SL_COOLDOWN", BTC_SL_COOLDOWN),
+                    ("BTC_TRADE_COOLDOWN", BTC_TRADE_COOLDOWN),
+                    ("ETH_SL_COOLDOWN", ETH_SL_COOLDOWN),
+                    ("ETH_TRADE_COOLDOWN", ETH_TRADE_COOLDOWN),
+                    ("DOGE_SL_COOLDOWN", DOGE_SL_COOLDOWN),
+                    ("DOGE_TRADE_COOLDOWN", DOGE_TRADE_COOLDOWN),
+                    ("OPEN_FAIL_COOLDOWN", OPEN_FAIL_COOLDOWN),
+                    ("DOGE_COOLDOWN_MIN", DOGE_COOLDOWN_MIN)):
+        if s < 0:
+            problems.append(f"{name}={s} 不能为负数")
+    if HEARTBEAT_HOURS <= 0:
+        problems.append(f"HEARTBEAT_HOURS={HEARTBEAT_HOURS} 必须大于 0")
+    if BTC_DUST_QTY < 0:
+        problems.append(f"BTC_DUST_QTY={BTC_DUST_QTY} 不能为负数")
+
+    # K 线周期字符串必须能被新鲜度守卫解析（15m / 1h 这类格式）：
+    # 写错时守卫会静默放行过期数据，等于守卫不存在
+    for name, iv in (("BTC_INTERVAL", BTC_INTERVAL),
+                     ("ETH_INTERVAL", ETH_INTERVAL),
+                     ("DOGE_TF_FAST", DOGE_TF_FAST),
+                     ("DOGE_TF_SLOW", DOGE_TF_SLOW)):
+        if _interval_ms(iv) is None:
+            problems.append(f"{name}={iv!r} 不是可识别的 K 线周期（如 15m / 1h）")
 
     return problems
 
@@ -752,12 +840,17 @@ def fetch_closes(symbol: str, interval: str, limit: int = RSI_KLINE_LIMIT) -> li
         logger.warning(f"K 线数据已过期，跳过本轮 | {symbol} {interval}")
         return None
     try:
-        return [float(b[4]) for b in data]
+        closes = [float(b[4]) for b in data]
     except (TypeError, ValueError, IndexError, KeyError):
         # K 线结构异常（接口变更/脏数据）按取不到行情处理：本轮跳过，
         # 绝不让解析异常冒泡打断开仓中途的止盈/止损挂单
         logger.warning(f"K 线数据结构异常，跳过本轮 | {symbol} {interval}")
         return None
+    if any(not math.isfinite(c) or c <= 0 for c in closes):
+        # NaN/Inf/非正价格会污染 RSI（NaN 比较恒假、信号静默失效），按脏数据跳过
+        logger.warning(f"K 线收盘价含非有限或非正值，跳过本轮 | {symbol} {interval}")
+        return None
+    return closes
 
 
 def fetch_ohlcv(symbol: str, interval: str, limit: int = RSI_KLINE_LIMIT):
@@ -770,19 +863,24 @@ def fetch_ohlcv(symbol: str, interval: str, limit: int = RSI_KLINE_LIMIT):
         logger.warning(f"K 线数据已过期，ATR 本轮不可用 | {symbol} {interval}")
         return None, None, None
     try:
-        return (
-            [float(b[2]) for b in data],
-            [float(b[3]) for b in data],
-            [float(b[4]) for b in data],
-        )
+        highs = [float(b[2]) for b in data]
+        lows = [float(b[3]) for b in data]
+        closes = [float(b[4]) for b in data]
     except (TypeError, ValueError, IndexError, KeyError):
         logger.warning(f"K 线数据结构异常，ATR 本轮不可用 | {symbol} {interval}")
         return None, None, None
+    if any(not math.isfinite(v) or v <= 0 for v in highs + lows + closes) \
+            or any(h < l for h, l in zip(highs, lows)):
+        logger.warning(f"K 线价格含非有限/非正值或高低价倒挂，ATR 本轮不可用 | {symbol} {interval}")
+        return None, None, None
+    return highs, lows, closes
 
 
 def calc_rsi_wilder(closes: list[float], period: int = 14) -> float | None:
     """Wilder 平滑 RSI（与 TradingView 默认一致）"""
-    if len(closes) < period + 1:
+    if period < 1 or len(closes) < period + 1:
+        return None
+    if any(not math.isfinite(c) for c in closes):
         return None
     deltas   = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
     gains    = [max(d, 0.0) for d in deltas]
@@ -801,7 +899,9 @@ def calc_rsi_wilder(closes: list[float], period: int = 14) -> float | None:
 
 def calc_rsi_ema(closes: list[float], period: int = 14) -> float | None:
     """EWM RSI（com=period-1，与 BTC 原版 pandas ewm 一致）"""
-    if len(closes) < period + 1:
+    if period < 1 or len(closes) < period + 1:
+        return None
+    if any(not math.isfinite(c) for c in closes):
         return None
     df    = pd.Series(closes)
     delta = df.diff()
@@ -811,13 +911,19 @@ def calc_rsi_ema(closes: list[float], period: int = 14) -> float | None:
             down.ewm(com=period - 1, adjust=False).mean()
     rsi   = 100 - (100 / (1 + rs))
     val   = rsi.iloc[-1]
-    return None if pd.isna(val) else round(float(val), 2)
+    if pd.isna(val):
+        # 全程横盘时涨跌均为 0，RS 为 0/0=NaN：与 Wilder 口径一致
+        # 返回中性 50（不触发任何信号），其余 NaN 按算不出处理
+        return 50.0 if max(closes) == min(closes) else None
+    return round(float(val), 2)
 
 
 def calc_atr(highs, lows, closes, period: int = 14) -> float | None:
-    if not highs or not lows or not closes:
+    if period < 1 or not highs or not lows or not closes:
         return None
     if len(highs) != len(lows) or len(highs) != len(closes) or len(closes) < period + 1:
+        return None
+    if any(not math.isfinite(v) for v in list(highs) + list(lows) + list(closes)):
         return None
     trs = [
         max(highs[i] - lows[i],
@@ -832,9 +938,8 @@ def get_mark_price(symbol: str) -> float | None:
     data = public_get("/fapi/v1/premiumIndex", {"symbol": symbol})
     if not data:
         return None
-    try:
-        price = float(data["markPrice"])
-    except (TypeError, ValueError, KeyError):
+    price = _finite_float(data.get("markPrice") if isinstance(data, dict) else None)
+    if price is None:
         logger.warning(f"标记价响应结构异常 | {symbol}")
         return None
     return price if price > 0 else None
@@ -1037,10 +1142,7 @@ def get_usdt_balance() -> float | None:
     if isinstance(data, list):
         for a in data:
             if isinstance(a, dict) and a.get("asset") == "USDT":
-                try:
-                    return float(a["availableBalance"])
-                except (TypeError, ValueError, KeyError):
-                    break
+                return _finite_float(a.get("availableBalance"))
     return None
 
 
@@ -1061,12 +1163,12 @@ def get_position(symbol: str) -> tuple[float, float, float] | None:
     if isinstance(data, list):
         for p in data:
             if isinstance(p, dict) and p.get("symbol") == symbol:
-                try:
-                    return (float(p["positionAmt"]),
-                            float(p["entryPrice"]),
-                            float(p["unRealizedProfit"]))
-                except (TypeError, ValueError, KeyError):
+                amt = _finite_float(p.get("positionAmt"))
+                entry = _finite_float(p.get("entryPrice"))
+                pnl = _finite_float(p.get("unRealizedProfit"))
+                if amt is None or entry is None or pnl is None:
                     break
+                return (amt, entry, pnl)
     return None
 
 
@@ -1078,11 +1180,8 @@ def get_fill_price(symbol: str, order_id: int) -> float:
     res = signed_request("GET", "/fapi/v1/order",
                          {"symbol": symbol, "orderId": order_id}, quiet=True)
     if isinstance(res, dict):
-        try:
-            price = float(res.get("avgPrice", 0))
-        except (TypeError, ValueError):
-            return 0.0
-        if price > 0:
+        price = _finite_float(res.get("avgPrice", 0))
+        if price is not None and price > 0:
             return price
     return 0.0
 
@@ -1098,12 +1197,23 @@ def get_open_orders(symbol: str) -> list[dict] | None:
     return data if isinstance(data, list) else None
 
 
-def cancel_all_orders(symbol: str):
+def cancel_all_orders(symbol: str) -> bool:
+    """撤销该标的全部挂单，返回是否成功。
+
+    旧版不看结果：撤单失败时上层仍宣称“已自动撤销残留挂单”，
+    反手/开仓还会带着旧的 closePosition 止损单开新仓——旧止损单
+    一旦触发会把新仓一起平掉。现在失败如实返回 False，由调用方
+    决定中止开仓或告警人工核对。
+    """
     if DRY_RUN:
         _sim_cancel_all(symbol)
-        return
-    signed_request("DELETE", "/fapi/v1/allOpenOrders",
-                   {"symbol": symbol}, quiet=True)
+        return True
+    res = signed_request("DELETE", "/fapi/v1/allOpenOrders",
+                         {"symbol": symbol}, quiet=True)
+    if res is None:
+        logger.error(f"撤销全部挂单失败 | {symbol} | 原因={_last_api_error}")
+        return False
+    return True
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -1176,6 +1286,15 @@ def place_atr_stop_loss(symbol: str, tag: str, tp_side: str, direction: str,
                         sl_min_pct: float, sl_max_pct: float,
                         price_prec: int, interval: str,
                         max_retry: int) -> tuple[bool, str]:
+    if not (math.isfinite(fill_price) and fill_price > 0):
+        # 成交价异常时算不出可信止损价：如实告警人工处理，绝不挂垃圾价单
+        logger.critical(f"{tag} 成交价异常（{fill_price}），无法计算止损价")
+        send_tg(
+            f"🚨🚨 *{tag} 止损缺失告警*\n"
+            f"仓位已开但成交价异常（`{fill_price}`），无法计算自动止损价，仓位保留\n"
+            f"请尽快登录币安手动设置止损\n{now_str()}"
+        )
+        return False, "🚨 成交价异常，无法计算止损价，仓位缺少自动止损保护！请尽快手动设置"
     # 计算 ATR 动态止损距离，夹在 [MIN, MAX]：下限防噪音扫损，上限确保远离强平线
     highs, lows, atr_closes = fetch_ohlcv(symbol, interval)
     atr = calc_atr(highs, lows, atr_closes, atr_period)
@@ -1280,7 +1399,13 @@ def _btc_open(side: str, rsi: float):
 
     logger.info(f"BTC 准备开单 | side={side} | qty={final_qty_s} | 余额={balance:.2f} | RSI={rsi}")
 
-    # ③ 市价开仓
+    # ③ 撤销残留挂单后市价开仓（与 ETH/DOGE 对齐）：手动平仓后遗留的
+    #    reduceOnly 止盈单若不撤，会在新仓上按旧价格误平；撤单失败则中止
+    if not cancel_all_orders(BTC_SYMBOL):
+        send_tg(f"🚨 *BTC 开仓中止：旧挂单撤销失败*\n残留挂单可能误平新仓，请登录币安人工核对\n原因: `{_last_api_error}`\n⏸️ {OPEN_FAIL_COOLDOWN//60} 分钟后重试\n时间: {now_str()}")
+        logger.error(f"BTC 开仓前撤单失败，中止开仓 | 原因={_last_api_error}")
+        _btc_cooldown_until = datetime.now() + timedelta(seconds=OPEN_FAIL_COOLDOWN)
+        return
     order_res = place_market(BTC_SYMBOL, side, final_qty_s)
     if not is_order_ok(order_res):
         send_tg(f"❌ *BTC 开单失败*\nRSI={rsi:.1f} | 原因: `{_last_api_error}`\n⏸️ {OPEN_FAIL_COOLDOWN//60} 分钟后重试")
@@ -1381,14 +1506,15 @@ def check_btc():
         logger.info(f"BTC 持仓归零检测：上轮={_btc_last_known_pos} → 本轮=0")
         # 与 ETH/DOGE 对齐：仓位已归零，撤掉残留止盈单，避免留下孤儿单
         # （reduceOnly 孤儿单会在日后手动开仓时误平新仓）
-        cancel_all_orders(BTC_SYMBOL)
+        cancelled = cancel_all_orders(BTC_SYMBOL)
         send_tg(
             f"🔔 *BTC 持仓平仓检测*\n"
             f"上轮持仓: `{_btc_last_known_pos}`\n"
             f"当前持仓: `0`\n"
             f"原因: 止盈成交 / 止损触发 / 手动平仓\n"
-            f"🧹 已自动撤销残留挂单\n"
-            f"⏸️ 启动 {BTC_SL_COOLDOWN//60} 分钟保护性冷却"
+            + ("🧹 已自动撤销残留挂单\n" if cancelled else
+               f"⚠️ 残留挂单撤销失败，请登录币安人工核对（原因: `{_last_api_error}`）\n")
+            + f"⏸️ 启动 {BTC_SL_COOLDOWN//60} 分钟保护性冷却"
         )
         _btc_cooldown_until = datetime.now() + timedelta(seconds=BTC_SL_COOLDOWN)
         _btc_last_known_pos = 0.0
@@ -1445,14 +1571,15 @@ def check_eth():
     if _eth_last_known_pos != 0.0 and pos_amt == 0.0:
         logger.info(f"ETH 持仓归零检测：上轮={_eth_last_known_pos} → 本轮=0")
         # 仓位已归零：撤掉残留的止盈或止损挂单，避免留下孤儿单
-        cancel_all_orders(ETH_SYMBOL)
+        cancelled = cancel_all_orders(ETH_SYMBOL)
         send_tg(
             f"🔔 *ETH 持仓平仓检测*\n"
             f"上轮持仓: `{_eth_last_known_pos:.4f}`\n"
             f"当前持仓: `0`\n"
             f"原因: 止盈成交 / 止损触发 / 手动平仓\n"
-            f"🧹 已自动撤销残留挂单\n"
-            f"⏸️ 启动 {ETH_SL_COOLDOWN//60} 分钟保护性冷却"
+            + ("🧹 已自动撤销残留挂单\n" if cancelled else
+               f"⚠️ 残留挂单撤销失败，请登录币安人工核对（原因: `{_last_api_error}`）\n")
+            + f"⏸️ 启动 {ETH_SL_COOLDOWN//60} 分钟保护性冷却"
         )
         _eth_cooldown_until = datetime.now() + timedelta(seconds=ETH_SL_COOLDOWN)
         _eth_last_known_pos = 0.0
@@ -1537,7 +1664,14 @@ def _eth_reverse(pos_amt: float, pos_pnl: float, new_direction: str, rsi: float)
         _eth_cooldown_until = datetime.now() + timedelta(seconds=OPEN_FAIL_COOLDOWN)
         return
 
-    cancel_all_orders(ETH_SYMBOL)
+    if not cancel_all_orders(ETH_SYMBOL):
+        # 旧止盈/止损没撤掉就开新仓，旧 closePosition 止损单触发时会
+        # 把新仓一起平掉 —— 中止开新仓，人工核对后再继续
+        _eth_last_known_pos = 0.0
+        send_tg(f"🚨 *ETH 反手撤残单失败，中止开新仓！*\n旧仓已平，但原止盈/止损未撤销，请登录币安人工核对\n原因: `{_last_api_error}`\n⏸️ {OPEN_FAIL_COOLDOWN//60} 分钟后重试\n时间: {now_str()}")
+        logger.error(f"ETH 反手平仓后撤残单失败，中止开新仓 | 原因={_last_api_error}")
+        _eth_cooldown_until = datetime.now() + timedelta(seconds=OPEN_FAIL_COOLDOWN)
+        return
     send_tg(
         f"🔄 *ETH 反手平旧仓*\n"
         f"旧方向: {'多' if has_long else '空'} | 浮盈: `{pos_pnl:+.2f}` USDT\n"
@@ -1612,8 +1746,13 @@ def _eth_open(direction: str, rsi: float, is_reversal: bool = False):
         _eth_cooldown_until = datetime.now() + timedelta(seconds=ETH_TRADE_COOLDOWN)
         return
 
-    # ④ 取消旧挂单，市价开仓
-    cancel_all_orders(ETH_SYMBOL)
+    # ④ 取消旧挂单，市价开仓（撤单失败则中止：残留的 closePosition
+    #    止损单会在触发时误平新仓，不能带着它开仓）
+    if not cancel_all_orders(ETH_SYMBOL):
+        send_tg(f"🚨 *ETH 开仓中止：旧挂单撤销失败*\n残留挂单可能误平新仓，请登录币安人工核对\n原因: `{_last_api_error}`\n⏸️ {OPEN_FAIL_COOLDOWN//60} 分钟后重试\n时间: {now_str()}")
+        logger.error(f"ETH 开仓前撤单失败，中止开仓 | 原因={_last_api_error}")
+        _eth_cooldown_until = datetime.now() + timedelta(seconds=OPEN_FAIL_COOLDOWN)
+        return
     order_res = place_market(ETH_SYMBOL, side, qty_s)
     if not is_order_ok(order_res):
         send_tg(f"❌ *ETH 开单失败*\nRSI={rsi:.2f} | 原因: `{_last_api_error}`\n⏸️ {OPEN_FAIL_COOLDOWN//60} 分钟后重试")
@@ -1741,14 +1880,15 @@ def check_doge():
         pos_amt, pos_entry, pos_pnl = pos
         if _doge_last_known_pos != 0.0 and pos_amt == 0.0:
             logger.info(f"DOGE 持仓归零检测：上轮={_doge_last_known_pos} → 本轮=0")
-            cancel_all_orders(DOGE_SYMBOL)
+            cancelled = cancel_all_orders(DOGE_SYMBOL)
             send_tg(
                 f"🔔 *DOGE 持仓平仓检测*\n"
                 f"上轮持仓: `{_doge_last_known_pos:.0f}`\n"
                 f"当前持仓: `0`\n"
                 f"原因: 止盈成交 / 止损触发 / 手动平仓\n"
-                f"🧹 已自动撤销残留挂单\n"
-                f"⏸️ 启动 {DOGE_SL_COOLDOWN//60} 分钟保护性冷却"
+                + ("🧹 已自动撤销残留挂单\n" if cancelled else
+                   f"⚠️ 残留挂单撤销失败，请登录币安人工核对（原因: `{_last_api_error}`）\n")
+                + f"⏸️ 启动 {DOGE_SL_COOLDOWN//60} 分钟保护性冷却"
             )
             _doge_cooldown_until = datetime.now() + timedelta(seconds=DOGE_SL_COOLDOWN)
             _doge_last_known_pos = 0.0
@@ -1866,7 +2006,14 @@ def _doge_reverse(pos_amt: float, pos_pnl: float, new_direction: str,
         _doge_cooldown_until = datetime.now() + timedelta(seconds=OPEN_FAIL_COOLDOWN)
         return
 
-    cancel_all_orders(DOGE_SYMBOL)
+    if not cancel_all_orders(DOGE_SYMBOL):
+        # 旧止盈/止损没撤掉就开新仓，旧 closePosition 止损单触发时会
+        # 把新仓一起平掉 —— 中止开新仓，人工核对后再继续
+        _doge_last_known_pos = 0.0
+        send_tg(f"🚨 *DOGE 反手撤残单失败，中止开新仓！*\n旧仓已平，但原止盈/止损未撤销，请登录币安人工核对\n原因: `{_last_api_error}`\n⏸️ {OPEN_FAIL_COOLDOWN//60} 分钟后重试\n时间: {now_str()}")
+        logger.error(f"DOGE 反手平仓后撤残单失败，中止开新仓 | 原因={_last_api_error}")
+        _doge_cooldown_until = datetime.now() + timedelta(seconds=OPEN_FAIL_COOLDOWN)
+        return
     send_tg(
         f"🔄 *DOGE 反手平旧仓*\n"
         f"旧方向: {'多' if has_long else '空'} | 浮盈: `{pos_pnl:+.2f}` USDT\n"
@@ -1936,8 +2083,13 @@ def _doge_open(direction: str, rsi_fast: float, rsi_slow: float,
         _doge_cooldown_until = datetime.now() + timedelta(seconds=DOGE_TRADE_COOLDOWN)
         return
 
-    # ④ 取消旧挂单，市价开仓
-    cancel_all_orders(DOGE_SYMBOL)
+    # ④ 取消旧挂单，市价开仓（撤单失败则中止：残留的 closePosition
+    #    止损单会在触发时误平新仓，不能带着它开仓）
+    if not cancel_all_orders(DOGE_SYMBOL):
+        send_tg(f"🚨 *DOGE 开仓中止：旧挂单撤销失败*\n残留挂单可能误平新仓，请登录币安人工核对\n原因: `{_last_api_error}`\n⏸️ {OPEN_FAIL_COOLDOWN//60} 分钟后重试\n时间: {now_str()}")
+        logger.error(f"DOGE 开仓前撤单失败，中止开仓 | 原因={_last_api_error}")
+        _doge_cooldown_until = datetime.now() + timedelta(seconds=OPEN_FAIL_COOLDOWN)
+        return
     order_res = place_market(DOGE_SYMBOL, side, qty_s)
     if not is_order_ok(order_res):
         send_tg(f"❌ *DOGE 开单失败*\n15m RSI={rsi_fast:.2f} 1h RSI={rsi_slow:.2f} | 原因: `{_last_api_error}`\n⏸️ {OPEN_FAIL_COOLDOWN//60} 分钟后重试")

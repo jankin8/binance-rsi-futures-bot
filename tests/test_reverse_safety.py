@@ -51,7 +51,9 @@ class TestEthReverseSafety(unittest.TestCase):
             manager.attach_mock(cancel, "cancel")
             manager.attach_mock(open_new, "open_new")
             bot._eth_reverse(0.5, 10.0, "short", 90.0)
-        order = [c[0] for c in manager.mock_calls]
+        # cancel_all_orders 现返回成功标志，bool 判断会多记一笔 __bool__ 调用，只看三步本身
+        order = [c[0] for c in manager.mock_calls
+                 if c[0] in ("place", "cancel", "open_new")]
         self.assertEqual(order, ["place", "cancel", "open_new"])
         open_new.assert_called_once_with("short", 90.0, is_reversal=True)
         self.assertEqual(bot._eth_last_known_pos, 0.0)
