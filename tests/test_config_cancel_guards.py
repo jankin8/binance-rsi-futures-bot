@@ -156,8 +156,9 @@ class TestCancelResult(unittest.TestCase):
         bot._doge_cooldown_until = None
 
     def test_cancel_returns_success_flag(self):
+        # DELETE 成功后还要回读挂单列表确认撤净（第二次 signed_request 为回读）
         with mock.patch.object(bot, "signed_request",
-                               return_value={"code": 200}):
+                               side_effect=[{"code": 200}, []]):
             self.assertTrue(bot.cancel_all_orders("ETHUSDT"))
         with mock.patch.object(bot, "signed_request", return_value=None):
             self.assertFalse(bot.cancel_all_orders("ETHUSDT"))

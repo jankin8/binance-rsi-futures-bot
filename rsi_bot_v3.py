@@ -41,6 +41,7 @@
 ║   · 公共接口限流冷却：行情接口 429/418 后全局暂停公共请求，不延长封禁     ║
 ║   · 数值有限性防御：行情/余额/持仓中的 NaN/Inf 一律按查询失败处理       ║
 ║   · 撤单结果如实处理：撤残单失败不误报已撤销，开新仓前撤单失败则中止   ║
+║   · 订单状态确认：撤单后回读确认撤净，TP/SL 重试前先查单防重复挂单    ║
 ║   · 服务器时间同步（启动+每小时，-1021 自动校时重试）                       ║
 ║   · 启动配置校验（密钥/参数不合理直接说清并退出）                           ║
 ║   · 模拟模式 dry-run（DRY_RUN=1：真实行情+模拟成交，签名请求硬拦截）       ║
@@ -336,6 +337,11 @@ def _query_order_by_client_id(symbol: str, client_order_id: str) -> tuple[dict |
     才允许重新下单；查单本身失败（网络/5xx）时为 False，调用方不得
     盲目重发下单请求（宁可本轮放弃，也不能冒重复开仓的风险）。
     """
+    global _last_api_error
+    # 先清掉上一次请求的失败原因：旧版直接看 _last_api_error 里有没有
+    # -2013，若本次查单返回了结构异常的成功响应（不更新失败原因），
+    # 上一笔残留的 -2013 会被误当成本次“确认不存在”，放行重复下单
+    _last_api_error = ""
     res = signed_request("GET", "/fapi/v1/order",
                          {"symbol": symbol, "origClientOrderId": client_order_id},
                          quiet=True)
@@ -408,7 +414,9 @@ def signed_request(method: str, endpoint: str, params: dict = None, quiet=False)
                 r = requests.post(url, params=p, headers=headers, timeout=10)
 
             if r.status_code == 200:
-                return r.json()
+                data = r.json()
+                _last_api_error = ""  # 本次请求成功，旧失败原因作废，防下游误读
+                return data
 
             _last_api_error = f"HTTP {r.status_code} {r.text[:200]}"
 
@@ -1197,14 +1205,47 @@ def get_open_orders(symbol: str) -> list[dict] | None:
     return data if isinstance(data, list) else None
 
 
+def _protective_order_state(symbol: str, side: str, otype: str,
+                            price_field: str, price_s: str,
+                            qty_s: str | None = None) -> bool | None:
+    """同方向/同类型/同价格（TP 另同数量）的保护单是否已挂在交易所。
+
+    返回 True=已存在、False=确认不存在、None=挂单查询失败无法确认。
+    TP/SL 挂单重试前用它确认上一笔的真实状态：上一笔可能其实已挂上、
+    只是响应丢了或返回了非成功状态，盲目重试会挂出第二张同价保护单
+    ——多出的 reduceOnly/closePosition 单在仓位平掉后成孤儿单，可能
+    误平日后的新仓。价格/数量都对上才算同一张单，旧残单价格不同
+    不会被误认成本次保护单。
+    """
+    orders = get_open_orders(symbol)
+    if orders is None:
+        return None
+    target_price = _finite_float(price_s)
+    target_qty = _finite_float(qty_s) if qty_s is not None else None
+    for o in orders:
+        if not isinstance(o, dict):
+            continue
+        if o.get("side") != side or o.get("type") != otype:
+            continue
+        if _finite_float(o.get(price_field)) != target_price:
+            continue
+        if qty_s is not None and _finite_float(o.get("origQty")) != target_qty:
+            continue
+        return True
+    return False
+
+
 def cancel_all_orders(symbol: str) -> bool:
     """撤销该标的全部挂单，返回是否成功。
 
     旧版不看结果：撤单失败时上层仍宣称“已自动撤销残留挂单”，
     反手/开仓还会带着旧的 closePosition 止损单开新仓——旧止损单
     一旦触发会把新仓一起平掉。现在失败如实返回 False，由调用方
-    决定中止开仓或告警人工核对。
+    决定中止开仓或告警人工核对。DELETE 返回成功后还要回读挂单列表
+    确认真的撤净：仍有残单、或回读查询失败无法确认，都按撤单失败
+    处理（宁可中止开仓进冷却，也不能带着未确认的旧止损单开新仓）。
     """
+    global _last_api_error
     if DRY_RUN:
         _sim_cancel_all(symbol)
         return True
@@ -1212,6 +1253,15 @@ def cancel_all_orders(symbol: str) -> bool:
                          {"symbol": symbol}, quiet=True)
     if res is None:
         logger.error(f"撤销全部挂单失败 | {symbol} | 原因={_last_api_error}")
+        return False
+    remaining = get_open_orders(symbol)
+    if remaining is None:
+        _last_api_error = f"撤销全部挂单后挂单查询失败，无法确认 {symbol} 残留挂单已撤净"
+        logger.error(f"{_last_api_error}，按撤单失败处理")
+        return False
+    if remaining:
+        _last_api_error = f"撤销全部挂单后仍有 {len(remaining)} 笔挂单未撤净（{symbol}）"
+        logger.error(f"{_last_api_error}，按撤单失败处理")
         return False
     return True
 
@@ -1275,6 +1325,42 @@ def place_stop_market(symbol: str, side: str, qty_str: str,
     return signed_request("POST", "/fapi/v1/order", params)
 
 
+def _place_protective_with_retry(symbol: str, tag: str, side: str,
+                                 otype: str, price_field: str, price_s: str,
+                                 qty_s: str | None, max_retry: int,
+                                 place_fn) -> bool:
+    """带状态确认的保护单（止盈/止损）挂单重试，返回是否已挂出。
+
+    旧版失败就直接重试：上一笔可能其实已挂上、只是响应丢了或返回
+    非成功状态，盲目重试会挂出第二张同价保护单，多出的单在仓位
+    平掉后成孤儿单，可能误平日后的新仓。现在每次重试前先查挂单
+    列表——同方向/同类型/同价格（TP 另同数量）的单已存在就确认
+    成功、不再重挂；确认不存在才重试；挂单查询也失败、状态无法
+    确认时停止重试并如实告警（宁可缺保护单让人手工补，也不能
+    盲目挂出重复单）。最后一笔失败后不再多睡 1 秒才告警/挂止损。
+    """
+    global _last_api_error
+    for attempt in range(max_retry):
+        if attempt > 0:
+            state = _protective_order_state(symbol, side, otype,
+                                            price_field, price_s, qty_s)
+            if state is True:
+                logger.info(f"{tag} 重试前查单确认保护单已挂出，不重复挂单 | 价格={price_s}")
+                return True
+            if state is None:
+                _last_api_error = (f"{tag} 挂单结果未知且挂单查询失败，"
+                                   f"为防重复挂单已停止重试，请人工核对")
+                logger.error(_last_api_error)
+                return False
+        if is_order_ok(place_fn()):
+            logger.info(f"{tag} 挂单成功 | 价格={price_s} | attempt={attempt+1}")
+            return True
+        logger.warning(f"{tag} 挂单失败 attempt={attempt+1} | 原因={_last_api_error}")
+        if attempt + 1 < max_retry:
+            time.sleep(1)
+    return False
+
+
 # ══════════════════════════════════════════════════════════════════════
 #  🛡️ 通用：ATR 动态止损挂单（供 ETH / DOGE 复用）
 #  · 成功 → 返回 (True, 状态文案)
@@ -1311,16 +1397,14 @@ def place_atr_stop_loss(symbol: str, tag: str, tp_side: str, direction: str,
                   else fill_price * (1 + sl_dist_pct))
     sl_price_s = fmt_price(max(0.00001, sl_price), price_prec)
 
-    for attempt in range(max_retry):
-        sl_res = place_stop_market(symbol, tp_side, qty_s, sl_price_s,
-                                   close_position=True)
-        if is_order_ok(sl_res):
-            logger.info(f"{tag} 止损挂单成功 | 价格={sl_price_s} | attempt={attempt+1}")
-            return True, (f"🛡️ 止损已挂出，触发价 `{sl_price_s}`"
-                          f"（距开仓 {sl_dist_pct*100:.2f}%，{atr_note}）")
-        # 每次失败把真因写日志（_last_api_error 来自 signed_request）
-        logger.warning(f"{tag} 止损挂单失败 attempt={attempt+1} | 原因={_last_api_error}")
-        time.sleep(1)
+    sl_ok = _place_protective_with_retry(
+        symbol, f"{tag} 止损", tp_side, "STOP_MARKET", "stopPrice",
+        sl_price_s, None, max_retry,
+        lambda: place_stop_market(symbol, tp_side, qty_s, sl_price_s,
+                                  close_position=True))
+    if sl_ok:
+        return True, (f"🛡️ 止损已挂出，触发价 `{sl_price_s}`"
+                      f"（距开仓 {sl_dist_pct*100:.2f}%，{atr_note}）")
 
     # 全部失败：绝不平仓（持仓可能正常，仅缺自动保护），记真因 + 独立高优先级告警
     logger.critical(f"{tag} 止损挂单全部失败 | 原因={_last_api_error} | 参考价={sl_price_s}")
@@ -1331,7 +1415,7 @@ def place_atr_stop_loss(symbol: str, tag: str, tp_side: str, direction: str,
         f"⚠️ 建议手工止损价：`{sl_price_s}`（距开仓 {sl_dist_pct*100:.2f}%）\n"
         f"请尽快登录币安手动设置\n{now_str()}"
     )
-    sl_status = (f"🚨 止损挂单连续失败 {max_retry} 次，仓位缺少自动止损保护！\n"
+    sl_status = (f"🚨 止损挂单失败，仓位缺少自动止损保护！\n"
                  f"原因: `{_last_api_error}`\n"
                  f"⚠️ 建议手工止损价：`{sl_price_s}`（距开仓 {sl_dist_pct*100:.2f}%），请尽快手动设置")
     return False, sl_status
@@ -1439,21 +1523,15 @@ def _btc_open(side: str, rsi: float):
     tp_price_s = fmt_price(tp_price, _BTC_PRICE_PREC)
 
     # ⑤ 挂止盈（带重试）—— 失败不再紧急平仓，仓位保留
-    tp_ok     = False
-    tp_status = ""
-    for attempt in range(BTC_MAX_TP_RETRY):
-        tp_res = place_limit_reduce(BTC_SYMBOL, tp_side, tp_qty_s, tp_price_s)
-        if is_order_ok(tp_res):
-            tp_status = f"🎯 止盈已挂出，目标价 `{tp_price_s}`"
-            tp_ok     = True
-            logger.info(f"BTC 止盈挂单成功 | 价格={tp_price_s}")
-            break
-        logger.warning(f"BTC 止盈挂单失败 attempt={attempt+1} | 原因={_last_api_error}")
-        time.sleep(1)
+    tp_ok = _place_protective_with_retry(
+        BTC_SYMBOL, "BTC 止盈", tp_side, "LIMIT", "price",
+        tp_price_s, tp_qty_s, BTC_MAX_TP_RETRY,
+        lambda: place_limit_reduce(BTC_SYMBOL, tp_side, tp_qty_s, tp_price_s))
+    tp_status = f"🎯 止盈已挂出，目标价 `{tp_price_s}`" if tp_ok else ""
 
     if not tp_ok:
         # 指标触发的开仓必须保留：止盈挂不上只告警、不平仓
-        tp_status = (f"⚠️ 止盈连续失败 {BTC_MAX_TP_RETRY} 次（仓位保留，不平仓）\n"
+        tp_status = (f"⚠️ 止盈挂单失败（仓位保留，不平仓）\n"
                      f"原因: `{_last_api_error}`\n请关注并按需手工止盈/止损")
         logger.error(f"BTC 止盈全部失败 | 原因={_last_api_error}（仓位保留）")
         send_tg(f"⚠️ *BTC 止盈缺失*\n仓位 `{final_qty_s}` BTC 已开但止盈未挂上，仓位保留\n原因: `{_last_api_error}`\n{now_str()}")
@@ -1787,21 +1865,15 @@ def _eth_open(direction: str, rsi: float, is_reversal: bool = False):
     tp_price_s = fmt_price(tp_price, _ETH_PRICE_PREC)
 
     # ⑦ 挂止盈限价单（3次重试，失败→仅告警、仓位保留、继续挂止损）
-    tp_ok     = False
-    tp_status = ""
-    for attempt in range(ETH_MAX_TP_RETRY):
-        tp_res = place_limit_reduce(ETH_SYMBOL, tp_side, tp_qty_s, tp_price_s)
-        if is_order_ok(tp_res):
-            tp_status = f"🎯 止盈已挂出，目标价 `{tp_price_s}`"
-            tp_ok     = True
-            logger.info(f"ETH 止盈挂单成功 | 价格={tp_price_s} | attempt={attempt+1}")
-            break
-        logger.warning(f"ETH 止盈挂单失败 attempt={attempt+1} | 原因={_last_api_error}")
-        time.sleep(1)
+    tp_ok = _place_protective_with_retry(
+        ETH_SYMBOL, "ETH 止盈", tp_side, "LIMIT", "price",
+        tp_price_s, tp_qty_s, ETH_MAX_TP_RETRY,
+        lambda: place_limit_reduce(ETH_SYMBOL, tp_side, tp_qty_s, tp_price_s))
+    tp_status = f"🎯 止盈已挂出，目标价 `{tp_price_s}`" if tp_ok else ""
 
     if not tp_ok:
         # 指标触发的开仓必须保留：不平仓，仅告警，并继续尝试挂止损保护
-        tp_status = (f"⚠️ 止盈连续失败 {ETH_MAX_TP_RETRY} 次（仓位保留，不平仓）\n"
+        tp_status = (f"⚠️ 止盈挂单失败（仓位保留，不平仓）\n"
                      f"原因: `{_last_api_error}`")
         logger.error(f"ETH 止盈全部失败 | 原因={_last_api_error}（仓位保留）")
         send_tg(f"⚠️ *ETH 止盈缺失*\n仓位 `{tp_qty_s}` ETH 已开但止盈未挂上，仓位保留\n原因: `{_last_api_error}`\n{now_str()}")
@@ -2124,20 +2196,14 @@ def _doge_open(direction: str, rsi_fast: float, rsi_slow: float,
     tp_price_s = fmt_price(tp_price, _DOGE_PRICE_PREC)
 
     # ⑦ 挂止盈限价单（失败→仅告警、仓位保留）
-    tp_ok     = False
-    tp_status = ""
-    for attempt in range(DOGE_MAX_TP_RETRY):
-        tp_res = place_limit_reduce(DOGE_SYMBOL, tp_side, tp_qty_s, tp_price_s)
-        if is_order_ok(tp_res):
-            tp_status = f"🎯 止盈已挂出，目标价 `{tp_price_s}`"
-            tp_ok     = True
-            logger.info(f"DOGE 止盈挂单成功 | 价格={tp_price_s} | attempt={attempt+1}")
-            break
-        logger.warning(f"DOGE 止盈挂单失败 attempt={attempt+1} | 原因={_last_api_error}")
-        time.sleep(1)
+    tp_ok = _place_protective_with_retry(
+        DOGE_SYMBOL, "DOGE 止盈", tp_side, "LIMIT", "price",
+        tp_price_s, tp_qty_s, DOGE_MAX_TP_RETRY,
+        lambda: place_limit_reduce(DOGE_SYMBOL, tp_side, tp_qty_s, tp_price_s))
+    tp_status = f"🎯 止盈已挂出，目标价 `{tp_price_s}`" if tp_ok else ""
 
     if not tp_ok:
-        tp_status = (f"⚠️ 止盈连续失败 {DOGE_MAX_TP_RETRY} 次（仓位保留，不平仓）\n"
+        tp_status = (f"⚠️ 止盈挂单失败（仓位保留，不平仓）\n"
                      f"原因: `{_last_api_error}`")
         logger.error(f"DOGE 止盈全部失败 | 原因={_last_api_error}（仓位保留）")
         send_tg(f"⚠️ *DOGE 止盈缺失*\n仓位 `{tp_qty_s}` DOGE 已开但止盈未挂上，仓位保留\n原因: `{_last_api_error}`\n{now_str()}")
