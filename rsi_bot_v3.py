@@ -42,6 +42,8 @@
 ║   · 数值有限性防御：行情/余额/持仓中的 NaN/Inf 一律按查询失败处理       ║
 ║   · 撤单结果如实处理：撤残单失败不误报已撤销，开新仓前撤单失败则中止   ║
 ║   · 订单状态确认：撤单后回读确认撤净，TP/SL 重试前先查单防重复挂单    ║
+║   · 启动设置如实汇报：持仓模式/保证金模式没切换成功当场告警（无害码除外）║
+║   · TG 长消息自动截断到上限内，异常堆栈类长告警不再整条被拒收        ║
 ║   · 服务器时间同步（启动+每小时，-1021 自动校时重试）                       ║
 ║   · 启动配置校验（密钥/参数不合理直接说清并退出）                           ║
 ║   · 模拟模式 dry-run（DRY_RUN=1：真实行情+模拟成交，签名请求硬拦截）       ║
@@ -212,7 +214,12 @@ logger = logging.getLogger(__name__)
 def send_tg(msg: str):
     if DRY_RUN:
         msg = "🧪[模拟] " + msg
-    if not ENABLE_TG or not TG_BOT_TOKEN:
+    # Telegram 单条消息上限 4096 字符：异常信息拼出的长告警超限会被
+    # 整条拒收（Markdown 与纯文本降级都一样），关键告警反而送不到。
+    # 截断并注明，完整内容在日志里。
+    if len(msg) > 4096:
+        msg = msg[:4000] + "\n…（消息过长已截断，详见日志）"
+    if not ENABLE_TG or not TG_BOT_TOKEN or not TG_CHAT_ID:
         return
     url     = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
     payload = {
@@ -563,6 +570,11 @@ def _finite_float(value) -> float | None:
     return v if math.isfinite(v) else None
 
 
+def _is_number(value) -> bool:
+    """是否为真正的数字（bool 不算，字符串数字也不算）。"""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 def _tp_sl_qty_s(requested_f: float, held_f: float, qty_prec: int) -> str:
     """TP/SL 挂单数量（字符串）。
 
@@ -622,8 +634,60 @@ def validate_config() -> list[str]:
         problems.append("BINANCE_API_KEY 未设置（用环境变量或填入代码顶部配置区，见 .env.example）")
     if not DRY_RUN and not BINANCE_SECRET_KEY:
         problems.append("BINANCE_SECRET_KEY 未设置（用环境变量或填入代码顶部配置区，见 .env.example）")
-    if DRY_RUN and not (math.isfinite(DRY_RUN_BALANCE) and DRY_RUN_BALANCE > 0):
+    if DRY_RUN and not (_is_number(DRY_RUN_BALANCE)
+                        and math.isfinite(DRY_RUN_BALANCE) and DRY_RUN_BALANCE > 0):
         problems.append(f"DRY_RUN_BALANCE={DRY_RUN_BALANCE} 必须是大于 0 的有限数")
+
+    # 全部数值配置先过类型与有限性关：NaN 的比较恒为 False，能绕过
+    # 下面多数范围检查（POLL_INTERVAL=NaN 会让主循环睡死、冷却=Inf
+    # 永远不再交易、BTC_DUST_QTY=Inf 会把真实持仓恒判为无仓而重复
+    # 开仓）；写成字符串则会在比较时直接抛错崩溃，而不是列出问题。
+    numeric = (
+        ("BTC_LEVERAGE", BTC_LEVERAGE), ("ETH_LEVERAGE", ETH_LEVERAGE),
+        ("DOGE_LEVERAGE", DOGE_LEVERAGE),
+        ("BTC_RSI_BUY", BTC_RSI_BUY), ("BTC_RSI_SELL", BTC_RSI_SELL),
+        ("ETH_RSI_OVERSELL", ETH_RSI_OVERSELL),
+        ("ETH_RSI_OVERBUY", ETH_RSI_OVERBUY),
+        ("DOGE_RSI_OB_FAST", DOGE_RSI_OB_FAST),
+        ("DOGE_RSI_OB_SLOW", DOGE_RSI_OB_SLOW),
+        ("DOGE_RSI_OS_FAST", DOGE_RSI_OS_FAST),
+        ("DOGE_RSI_OS_SLOW", DOGE_RSI_OS_SLOW),
+        ("BTC_LEVERAGE_MULT", BTC_LEVERAGE_MULT),
+        ("ETH_TRADE_USDT", ETH_TRADE_USDT),
+        ("DOGE_TRADE_USDT", DOGE_TRADE_USDT),
+        ("BTC_TAKE_PROFIT_PCT", BTC_TAKE_PROFIT_PCT),
+        ("BTC_STOP_LOSS_PCT", BTC_STOP_LOSS_PCT),
+        ("ETH_TAKE_PROFIT_PCT", ETH_TAKE_PROFIT_PCT),
+        ("DOGE_TAKE_PROFIT_PCT", DOGE_TAKE_PROFIT_PCT),
+        ("ETH_SL_MIN_PCT", ETH_SL_MIN_PCT), ("ETH_SL_MAX_PCT", ETH_SL_MAX_PCT),
+        ("DOGE_SL_MIN_PCT", DOGE_SL_MIN_PCT), ("DOGE_SL_MAX_PCT", DOGE_SL_MAX_PCT),
+        ("ETH_SL_ATR_MULT", ETH_SL_ATR_MULT), ("DOGE_SL_ATR_MULT", DOGE_SL_ATR_MULT),
+        ("ETH_RSI_PERIOD", ETH_RSI_PERIOD), ("ETH_ATR_PERIOD", ETH_ATR_PERIOD),
+        ("DOGE_RSI_PERIOD", DOGE_RSI_PERIOD), ("DOGE_ATR_PERIOD", DOGE_ATR_PERIOD),
+        ("RSI_KLINE_LIMIT", RSI_KLINE_LIMIT), ("RECV_WINDOW", RECV_WINDOW),
+        ("POLL_INTERVAL", POLL_INTERVAL), ("HEARTBEAT_HOURS", HEARTBEAT_HOURS),
+        ("BTC_DUST_QTY", BTC_DUST_QTY), ("DOGE_COOLDOWN_MIN", DOGE_COOLDOWN_MIN),
+        ("BTC_MAX_TP_RETRY", BTC_MAX_TP_RETRY),
+        ("ETH_MAX_TP_RETRY", ETH_MAX_TP_RETRY),
+        ("DOGE_MAX_TP_RETRY", DOGE_MAX_TP_RETRY),
+        ("BTC_SL_COOLDOWN", BTC_SL_COOLDOWN),
+        ("BTC_TRADE_COOLDOWN", BTC_TRADE_COOLDOWN),
+        ("ETH_SL_COOLDOWN", ETH_SL_COOLDOWN),
+        ("ETH_TRADE_COOLDOWN", ETH_TRADE_COOLDOWN),
+        ("DOGE_SL_COOLDOWN", DOGE_SL_COOLDOWN),
+        ("DOGE_TRADE_COOLDOWN", DOGE_TRADE_COOLDOWN),
+        ("OPEN_FAIL_COOLDOWN", OPEN_FAIL_COOLDOWN),
+    )
+    non_numeric = False
+    for name, v in numeric:
+        if not _is_number(v):
+            problems.append(f"{name}={v!r} 必须是数字")
+            non_numeric = True
+        elif not math.isfinite(v):
+            problems.append(f"{name}={v} 必须是有限数（不能是 NaN/Inf）")
+    if non_numeric:
+        # 非数字参与下面的大小比较会直接抛错，先把问题列清返回
+        return problems
 
     for name, lev in (("BTC_LEVERAGE", BTC_LEVERAGE),
                       ("ETH_LEVERAGE", ETH_LEVERAGE),
@@ -732,6 +796,21 @@ def validate_config() -> list[str]:
 # ══════════════════════════════════════════════════════════════════════
 #  🔧 初始化：精度 & 账户设置
 # ══════════════════════════════════════════════════════════════════════
+def _setup_ok(res, benign_codes: tuple[str, ...] = ()) -> bool:
+    """账户设置类请求是否算生效。
+
+    成功返回非 None；失败时看币安错误码：-4059（已是单向持仓）、
+    -4046（已是全仓）这类“本来就是目标状态”是无害的，算生效；
+    其余失败（如有持仓/挂单时切不了模式 -4067/-4068/-4047/-4048）
+    是真没切换成功，必须如实告警——旧版这类请求全走 quiet 且不看
+    结果，账户停在双向持仓时机器人照常“初始化完成”，之后每笔下单
+    都被 -4061 拒掉，人还以为是信号没触发。
+    """
+    if res is not None:
+        return True
+    return any(code in _last_api_error for code in benign_codes)
+
+
 def init():
     global _BTC_QTY_PREC, _BTC_PRICE_PREC, _ETH_QTY_PREC, _ETH_PRICE_PREC
     global _DOGE_QTY_PREC, _DOGE_PRICE_PREC
@@ -771,27 +850,42 @@ def init():
         print("  模拟初始化完成")
         return
 
-    # 单向持仓模式
-    signed_request("POST", "/fapi/v1/positionSide/dual",
-                   {"dualSidePosition": "false"}, quiet=True)
+    setup_warnings: list[str] = []
+
+    # 单向持仓模式（-4059=已是单向，无害；切不过去则下单会被 -4061 拒）
+    pos_ok = _setup_ok(signed_request(
+        "POST", "/fapi/v1/positionSide/dual",
+        {"dualSidePosition": "false"}, quiet=True), ("-4059",))
+    if not pos_ok:
+        setup_warnings.append(
+            f"持仓模式未能切换为单向（{_last_api_error[:120]}）：账户若仍在双向持仓，"
+            "下单会被币安以 -4061 拒绝。请先平仓并撤销全部挂单后手动切换，"
+            "或确认账户已是单向模式")
+
+    def _set_margin(symbol: str, tag: str):
+        # 全仓保证金（-4046=已是全仓，无害；有持仓/挂单时切不了）
+        if not _setup_ok(signed_request(
+                "POST", "/fapi/v1/marginType",
+                {"symbol": symbol, "marginType": "CROSSED"}, quiet=True),
+                ("-4046",)):
+            setup_warnings.append(
+                f"{tag} 保证金模式未能切换为全仓（{_last_api_error[:120]}）："
+                "若仍是逐仓，强平距离与预期不同，请平仓撤单后手动切换")
 
     # BTC 账户设置（杠杆原版漏设，这里补上；不想改可注释掉下一行）
     btc_lev_ok = signed_request("POST", "/fapi/v1/leverage",
                    {"symbol": BTC_SYMBOL, "leverage": BTC_LEVERAGE}) is not None
-    signed_request("POST", "/fapi/v1/marginType",
-                   {"symbol": BTC_SYMBOL, "marginType": "CROSSED"}, quiet=True)
+    _set_margin(BTC_SYMBOL, "BTC")
     # ETH 账户设置
     eth_lev_ok = signed_request("POST", "/fapi/v1/leverage",
                    {"symbol": ETH_SYMBOL, "leverage": ETH_LEVERAGE}) is not None
-    signed_request("POST", "/fapi/v1/marginType",
-                   {"symbol": ETH_SYMBOL, "marginType": "CROSSED"}, quiet=True)
+    _set_margin(ETH_SYMBOL, "ETH")
     # DOGE 账户设置（仅交易模式需要）
     doge_lev_ok = True
     if DOGE_ENABLE_TRADE:
         doge_lev_ok = signed_request("POST", "/fapi/v1/leverage",
                        {"symbol": DOGE_SYMBOL, "leverage": DOGE_LEVERAGE}) is not None
-        signed_request("POST", "/fapi/v1/marginType",
-                       {"symbol": DOGE_SYMBOL, "marginType": "CROSSED"}, quiet=True)
+        _set_margin(DOGE_SYMBOL, "DOGE")
 
     print(f"  BTC 杠杆{'已设置为' if btc_lev_ok else '⚠️ 设置失败，仍为账户原值'} {BTC_LEVERAGE}x（名义仍=余额×{BTC_LEVERAGE_MULT}）")
     print(f"  ETH 杠杆{'已设置为' if eth_lev_ok else '⚠️ 设置失败，仍为账户原值'} {ETH_LEVERAGE}x")
@@ -801,7 +895,13 @@ def init():
         print("  DOGE 仅预警模式")
     if not (btc_lev_ok and eth_lev_ok and doge_lev_ok):
         logger.warning("部分杠杆设置失败，请检查日志中的 API 返回真因（常见：名义金额超档位上限 -4028）")
-    print("  账户初始化完成")
+    for w in setup_warnings:
+        print(f"  ⚠️ {w}")
+        logger.warning(f"账户设置未生效：{w}")
+    if setup_warnings:
+        send_tg("⚠️ *账户设置未完全生效*\n" + "\n".join(f"· {w}" for w in setup_warnings)
+                + f"\n{now_str()}")
+    print("  账户初始化完成" + ("（有设置未生效，见上）" if setup_warnings else ""))
 
 
 # ══════════════════════════════════════════════════════════════════════
