@@ -44,6 +44,7 @@
 ║   · 订单状态确认：撤单后回读确认撤净，TP/SL 重试前先查单防重复挂单    ║
 ║   · 启动设置如实汇报：持仓模式/保证金模式没切换成功当场告警（无害码除外）║
 ║   · TG 长消息自动截断到上限内，异常堆栈类长告警不再整条被拒收        ║
+║   · 凭据脱敏：异常信息进日志/终端/TG 前抹掉 TG token、密钥与签名     ║
 ║   · 服务器时间同步（启动+每小时，-1021 自动校时重试）                       ║
 ║   · 启动配置校验（密钥/参数不合理直接说清并退出）                           ║
 ║   · 模拟模式 dry-run（DRY_RUN=1：真实行情+模拟成交，签名请求硬拦截）       ║
@@ -61,8 +62,10 @@ import hmac
 import logging
 import math
 import os
+import re
 import signal
 import time
+import traceback
 import uuid
 from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
@@ -208,6 +211,31 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def _redact_secrets(text) -> str:
+    """把文本里的真实凭据抹掉后再进日志/终端/TG。
+
+    requests 的连接异常会把完整 URL 拼进异常信息：TG 的 URL 里嵌着
+    bot token（/bot<token>/sendMessage），签名请求的 URL 里带
+    signature 参数。旧版把异常原样打进日志文件与终端——日志一旦被
+    分享出去排查问题，token 就等于公开，任何人都能冒充机器人发消息。
+    现按当前配置的真实值精确替换（短占位值不替换，防误伤正常文本），
+    再兜底抹掉 bot<token> 与 signature= 两种形态。
+    """
+    s = str(text)
+    for secret in (TG_BOT_TOKEN, BINANCE_API_KEY, BINANCE_SECRET_KEY):
+        if secret and len(str(secret)) >= 8:
+            s = s.replace(str(secret), "***")
+    s = re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot***", s)
+    s = re.sub(r"signature=[0-9a-fA-F]+", "signature=***", s)
+    return s
+
+
+def _log_exception_redacted(label: str):
+    """记录当前异常堆栈（脱敏后）。logger.exception 会原样附上异常
+    文本，里面若嵌着带 token 的 URL 照样泄漏，故手动格式化再脱敏。"""
+    logger.error(_redact_secrets(f"{label}\n{traceback.format_exc()}"))
+
+
 # ══════════════════════════════════════════════════════════════════════
 #  📡 Telegram（Markdown 失败自动降级纯文本）
 # ══════════════════════════════════════════════════════════════════════
@@ -239,8 +267,8 @@ def send_tg(msg: str):
         if res2.status_code != 200:
             logger.error(f"TG 纯文本推送失败: {res2.text[:200]}")
     except Exception as e:
-        logger.error(f"TG 推送异常: {e}")
-        print(f"  [TG] 异常: {e}")
+        logger.error(f"TG 推送异常: {_redact_secrets(e)}")
+        print(f"  [TG] 异常: {_redact_secrets(e)}")
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -288,7 +316,7 @@ def sync_server_time() -> bool:
             return True
         logger.warning(f"服务器时间同步失败：HTTP {r.status_code}")
     except Exception as e:
-        logger.warning(f"服务器时间同步失败，沿用旧偏移 {_server_time_offset_ms}ms：{e}")
+        logger.warning(f"服务器时间同步失败，沿用旧偏移 {_server_time_offset_ms}ms：{_redact_secrets(e)}")
     return False
 
 
@@ -479,10 +507,10 @@ def signed_request(method: str, endpoint: str, params: dict = None, quiet=False)
         except Exception as e:
             # 断网/超时：请求可能已送达并执行（下单请求下轮重试前先查单）
             ambiguous = True
-            _last_api_error = f"EXCEPTION {e}"
+            _last_api_error = f"EXCEPTION {_redact_secrets(e)}"
             wait = _backoff_seconds(0, attempt)
-            logger.error(f"签名请求异常 | {method} {endpoint} | attempt={attempt+1} | {e}")
-            print(f"  [请求异常 attempt={attempt+1}] {e}")
+            logger.error(f"签名请求异常 | {method} {endpoint} | attempt={attempt+1} | {_redact_secrets(e)}")
+            print(f"  [请求异常 attempt={attempt+1}] {_redact_secrets(e)}")
             if attempt < 3:
                 time.sleep(wait)
 
@@ -544,7 +572,7 @@ def public_get(endpoint: str, params: dict = None) -> list | dict | None:
             if attempt == 0:
                 time.sleep(_backoff_seconds(0, attempt))
                 continue
-            print(f"  [公共API异常] {e}")
+            print(f"  [公共API异常] {_redact_secrets(e)}")
     return None
 
 
@@ -688,6 +716,24 @@ def validate_config() -> list[str]:
     if non_numeric:
         # 非数字参与下面的大小比较会直接抛错，先把问题列清返回
         return problems
+
+    # 整数型配置写成小数同样是带病运行：指标周期 14.5 能通过上面的
+    # 范围检查，却在 RSI 切片时抛 TypeError（每轮检查异常、永不交易）；
+    # 杠杆/K 线条数/recvWindow/重试次数带小数会被币安拒单或 range 抛错。
+    for name, v in (("BTC_LEVERAGE", BTC_LEVERAGE),
+                    ("ETH_LEVERAGE", ETH_LEVERAGE),
+                    ("DOGE_LEVERAGE", DOGE_LEVERAGE),
+                    ("ETH_RSI_PERIOD", ETH_RSI_PERIOD),
+                    ("ETH_ATR_PERIOD", ETH_ATR_PERIOD),
+                    ("DOGE_RSI_PERIOD", DOGE_RSI_PERIOD),
+                    ("DOGE_ATR_PERIOD", DOGE_ATR_PERIOD),
+                    ("RSI_KLINE_LIMIT", RSI_KLINE_LIMIT),
+                    ("RECV_WINDOW", RECV_WINDOW),
+                    ("BTC_MAX_TP_RETRY", BTC_MAX_TP_RETRY),
+                    ("ETH_MAX_TP_RETRY", ETH_MAX_TP_RETRY),
+                    ("DOGE_MAX_TP_RETRY", DOGE_MAX_TP_RETRY)):
+        if not isinstance(v, int) or isinstance(v, bool):
+            problems.append(f"{name}={v} 必须是整数")
 
     for name, lev in (("BTC_LEVERAGE", BTC_LEVERAGE),
                       ("ETH_LEVERAGE", ETH_LEVERAGE),
@@ -911,11 +957,18 @@ _INTERVAL_UNIT_MS = {"m": 60_000, "h": 3_600_000, "d": 86_400_000, "w": 604_800_
 
 
 def _interval_ms(interval: str) -> int | None:
-    """K 线周期字符串（如 15m / 1h）换算为毫秒；无法解析返回 None。"""
+    """K 线周期字符串（如 15m / 1h）换算为毫秒；无法解析返回 None。
+
+    0m / -15m 这类非正周期同样算无法解析：旧版换算出 0/负毫秒能通过
+    启动校验，之后 klines 请求被币安拒掉、机器人看似在跑永不交易，
+    新鲜度守卫的判据也随之失效。
+    """
     try:
-        return int(interval[:-1]) * _INTERVAL_UNIT_MS[interval[-1]]
+        n = int(interval[:-1])
+        unit = _INTERVAL_UNIT_MS[interval[-1]]
     except (TypeError, ValueError, KeyError, IndexError):
         return None
+    return n * unit if n > 0 else None
 
 
 def _klines_fresh(data, interval: str, now_ms: int | None = None) -> bool:
@@ -2507,10 +2560,10 @@ def _run_guarded(label: str, fn) -> bool:
         fn()
         return True
     except Exception as e:
-        print(f"  ❌ {label} 检查异常: {e}")
-        logger.exception(f"{label} 检查异常: {e}")
-        if _should_alert_loop_error(f"{label}: {e}"):
-            send_tg(f"⚠️ *{label} 检查异常*\n`{e}`\n"
+        print(f"  ❌ {label} 检查异常: {_redact_secrets(e)}")
+        _log_exception_redacted(f"{label} 检查异常: {e}")
+        if _should_alert_loop_error(f"{label}: {_redact_secrets(e)}"):
+            send_tg(f"⚠️ *{label} 检查异常*\n`{_redact_secrets(e)}`\n"
                     f"（其他标的检查不受影响；同类异常 {LOOP_ERROR_ALERT_INTERVAL // 60} 分钟内不再重复提醒，详见日志）\n"
                     f"{now_str()}")
         return False
@@ -2617,11 +2670,11 @@ def run():
             logger.info("机器人手动停止")
             break
         except Exception as e:
-            print(f"  ❌ 主循环异常: {e}")
-            logger.exception(f"主循环异常: {e}")
+            print(f"  ❌ 主循环异常: {_redact_secrets(e)}")
+            _log_exception_redacted(f"主循环异常: {e}")
             # 同一异常 30 分钟内只推一次 TG（日志每轮照记），防刷屏
-            if _should_alert_loop_error(str(e)):
-                send_tg(f"⚠️ *主循环异常*\n`{e}`\n"
+            if _should_alert_loop_error(_redact_secrets(e)):
+                send_tg(f"⚠️ *主循环异常*\n`{_redact_secrets(e)}`\n"
                         f"（同类异常 {LOOP_ERROR_ALERT_INTERVAL // 60} 分钟内不再重复提醒，详见日志）\n"
                         f"{now_str()}")
             _sleep_interruptible(15)
