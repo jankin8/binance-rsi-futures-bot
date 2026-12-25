@@ -45,6 +45,7 @@
 ║   · 启动设置如实汇报：持仓模式/保证金模式没切换成功当场告警（无害码除外）║
 ║   · TG 长消息自动截断到上限内，异常堆栈类长告警不再整条被拒收        ║
 ║   · 凭据脱敏：异常信息进日志/终端/TG 前抹掉 TG token、密钥与签名     ║
+║   · 环境变量防误读：DRY_RUN=on 等写法正确识别，识别不了按模拟运行   ║
 ║   · 服务器时间同步（启动+每小时，-1021 自动校时重试）                       ║
 ║   · 启动配置校验（密钥/参数不合理直接说清并退出）                           ║
 ║   · 模拟模式 dry-run（DRY_RUN=1：真实行情+模拟成交，签名请求硬拦截）       ║
@@ -85,13 +86,36 @@ TG_BOT_TOKEN = ""                # @BotFather 获取
 TG_CHAT_ID   = ""                # @userinfobot 获取
 ENABLE_TG    = True
 
+def _env_bool(name: str) -> bool | None:
+    """解析布尔型环境变量；未设置/为空返回 None，无法识别也返回 None 并警告。
+
+    旧版 DRY_RUN 只认 1/true/yes：写成 DRY_RUN=on（或 y/t）的人本意是
+    开模拟模式，却会被当成实盘运行、真金白银下单。ENABLE_TG 则相反，
+    写 off 反而仍开启。现统一识别常见写法（大小写/首尾空白不敏感），
+    识别不了的由调用方决定安全侧默认值，绝不静默按危险侧解释。
+    """
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    v = raw.strip().lower()
+    if v in ("1", "true", "yes", "on", "y", "t"):
+        return True
+    if v in ("0", "false", "no", "off", "n", "f"):
+        return False
+    print(f"  ⚠️ 环境变量 {name}={raw!r} 不是可识别的布尔值"
+          f"（可用 1/true/yes/on 或 0/false/no/off）")
+    return None
+
+
 # 也可改用环境变量提供密钥（推荐：避免把真实密钥写进代码文件，见 .env.example）
-BINANCE_API_KEY    = os.environ.get("BINANCE_API_KEY", BINANCE_API_KEY)
-BINANCE_SECRET_KEY = os.environ.get("BINANCE_SECRET_KEY", BINANCE_SECRET_KEY)
-TG_BOT_TOKEN       = os.environ.get("TG_BOT_TOKEN", TG_BOT_TOKEN)
-TG_CHAT_ID         = os.environ.get("TG_CHAT_ID", TG_CHAT_ID)
-if os.environ.get("ENABLE_TG") is not None:
-    ENABLE_TG = os.environ["ENABLE_TG"].lower() not in ("0", "false", "no")
+# 首尾空白一并去掉：从网页/聊天复制密钥常带空格或换行，币安会直接拒单
+BINANCE_API_KEY    = os.environ.get("BINANCE_API_KEY", BINANCE_API_KEY).strip()
+BINANCE_SECRET_KEY = os.environ.get("BINANCE_SECRET_KEY", BINANCE_SECRET_KEY).strip()
+TG_BOT_TOKEN       = os.environ.get("TG_BOT_TOKEN", TG_BOT_TOKEN).strip()
+TG_CHAT_ID         = os.environ.get("TG_CHAT_ID", TG_CHAT_ID).strip()
+_env_enable_tg = _env_bool("ENABLE_TG")
+if _env_enable_tg is not None:
+    ENABLE_TG = _env_enable_tg
 
 # 🧪 模拟模式（dry-run）：True = 真实行情驱动模拟成交，绝不真实下单
 #    · 不需要币安密钥；签名请求被硬拦截，任何路径都发不出真实请求
@@ -99,8 +123,14 @@ if os.environ.get("ENABLE_TG") is not None:
 #    · 手续费按市价/止损 0.05%、限价 0.02% 近似；不含资金费与强平，结果偏乐观
 DRY_RUN         = False
 DRY_RUN_BALANCE = 10_000.0
-if os.environ.get("DRY_RUN") is not None:
-    DRY_RUN = os.environ["DRY_RUN"].lower() in ("1", "true", "yes")
+_env_dry_run = _env_bool("DRY_RUN")
+if _env_dry_run is not None:
+    DRY_RUN = _env_dry_run
+elif os.environ.get("DRY_RUN", "").strip():
+    # 写了值却识别不了：按模拟模式处理（安全侧），绝不冒实盘下单的风险
+    DRY_RUN = True
+    print("  ⚠️ DRY_RUN 无法识别，已按模拟模式（dry-run）运行，不会真实下单；"
+          "确认要实盘请改成 DRY_RUN=0")
 if os.environ.get("DRY_RUN_BALANCE"):
     try:
         DRY_RUN_BALANCE = float(os.environ["DRY_RUN_BALANCE"])
@@ -311,6 +341,13 @@ def sync_server_time() -> bool:
         after = int(time.time() * 1000)
         if r.status_code == 200:
             server_ms = int(r.json()["serverTime"])
+            # 合理性检查：代理/接口异常返回 0 或秒级时间戳时，偏移会被
+            # 算成天文数字，之后所有签名请求被拒、K 线新鲜度守卫也全灭
+            # （_now_ms 错位），机器人看似在跑永不交易。异常值不采信。
+            if not (1_500_000_000_000 <= server_ms <= 4_100_000_000_000):
+                logger.warning(f"服务器时间异常（{server_ms}），不采信，"
+                               f"沿用旧偏移 {_server_time_offset_ms}ms")
+                return False
             _server_time_offset_ms = _calc_time_offset(server_ms, before, after)
             logger.info(f"服务器时间已同步，本地偏移 {_server_time_offset_ms}ms")
             return True
@@ -800,6 +837,9 @@ def validate_config() -> list[str]:
     if RSI_KLINE_LIMIT < max_period + 1:
         problems.append(f"RSI_KLINE_LIMIT={RSI_KLINE_LIMIT} 太小：至少需要 "
                         f"{max_period + 1} 根 K 线才能算出 RSI/ATR")
+    if RSI_KLINE_LIMIT > 1500:
+        # 币安 klines 的 limit 上限为 1500，超了请求直接被拒、永不交易
+        problems.append(f"RSI_KLINE_LIMIT={RSI_KLINE_LIMIT} 超过币安 klines 上限 1500")
 
     for tag, mult in (("ETH", ETH_SL_ATR_MULT), ("DOGE", DOGE_SL_ATR_MULT)):
         if not (math.isfinite(mult) and mult > 0):
@@ -857,6 +897,23 @@ def _setup_ok(res, benign_codes: tuple[str, ...] = ()) -> bool:
     return any(code in _last_api_error for code in benign_codes)
 
 
+def _valid_precision(value) -> int | None:
+    """exchangeInfo 的精度字段是否可信（0~12 的整数）。
+
+    负精度会让 fmt_qty/fmt_price 抛 ValueError，天文数字精度会生成
+    垃圾数量串——接口/代理返回异常值时宁可保留内置默认值。
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(value, float) and value != v:
+        return None
+    return v if 0 <= v <= 12 else None
+
+
 def init():
     global _BTC_QTY_PREC, _BTC_PRICE_PREC, _ETH_QTY_PREC, _ETH_PRICE_PREC
     global _DOGE_QTY_PREC, _DOGE_PRICE_PREC
@@ -867,10 +924,14 @@ def init():
         for s in symbols:
             if not isinstance(s, dict):
                 continue
-            try:
-                qty_prec   = int(s["quantityPrecision"])
-                price_prec = int(s["pricePrecision"])
-            except (TypeError, ValueError, KeyError):
+            if s.get("symbol") not in (BTC_SYMBOL, ETH_SYMBOL, DOGE_SYMBOL):
+                continue
+            qty_prec   = _valid_precision(s.get("quantityPrecision"))
+            price_prec = _valid_precision(s.get("pricePrecision"))
+            if qty_prec is None or price_prec is None:
+                print(f"  ⚠️ {s.get('symbol')} 精度字段异常"
+                      f"（qty={s.get('quantityPrecision')!r}, "
+                      f"price={s.get('pricePrecision')!r}），保留默认值")
                 continue
             if s.get("symbol") == BTC_SYMBOL:
                 _BTC_QTY_PREC   = qty_prec
@@ -992,6 +1053,20 @@ def _klines_fresh(data, interval: str, now_ms: int | None = None) -> bool:
     return (now - open_ms <= 2 * step) and (open_ms - now <= step)
 
 
+def _klines_ordered(data) -> bool:
+    """K 线开盘时刻是否严格递增。
+
+    代理缓存拼包、接口异常可能返回乱序或重复的 K 线：新鲜度守卫只看
+    最后一根，乱序数据算出的 RSI 毫无意义却可能触发开仓。顺序不对
+    按脏数据跳过本轮。
+    """
+    try:
+        opens = [int(b[0]) for b in data]
+    except (TypeError, ValueError, IndexError, KeyError):
+        return False
+    return all(b > a for a, b in zip(opens, opens[1:]))
+
+
 def fetch_closes(symbol: str, interval: str, limit: int = RSI_KLINE_LIMIT) -> list[float] | None:
     data = public_get("/fapi/v1/klines",
                       {"symbol": symbol, "interval": interval, "limit": limit})
@@ -999,6 +1074,9 @@ def fetch_closes(symbol: str, interval: str, limit: int = RSI_KLINE_LIMIT) -> li
         return None
     if not _klines_fresh(data, interval):
         logger.warning(f"K 线数据已过期，跳过本轮 | {symbol} {interval}")
+        return None
+    if not _klines_ordered(data):
+        logger.warning(f"K 线顺序异常（乱序/重复），跳过本轮 | {symbol} {interval}")
         return None
     try:
         closes = [float(b[4]) for b in data]
@@ -1022,6 +1100,9 @@ def fetch_ohlcv(symbol: str, interval: str, limit: int = RSI_KLINE_LIMIT):
         return None, None, None
     if not _klines_fresh(data, interval):
         logger.warning(f"K 线数据已过期，ATR 本轮不可用 | {symbol} {interval}")
+        return None, None, None
+    if not _klines_ordered(data):
+        logger.warning(f"K 线顺序异常（乱序/重复），ATR 本轮不可用 | {symbol} {interval}")
         return None, None, None
     try:
         highs = [float(b[2]) for b in data]
@@ -1258,15 +1339,24 @@ def _sim_place_market(symbol: str, side: str, qty_str: str,
 
 
 def _sim_place_limit(symbol: str, side: str, qty_str: str, price_str: str) -> dict | None:
-    order = _sim_new_order(symbol, side, "LIMIT", float(qty_str), price=float(price_str))
+    qty, price = _finite_float(qty_str), _finite_float(price_str)
+    if not qty or qty <= 0 or not price or price <= 0:
+        # 价格为 0 的限价单会立刻以 0 价“成交”，把模拟资金算成巨亏
+        logger.warning(f"[模拟] 限价单失败（数量/价格无效）| {symbol} {side} {qty_str} @ {price_str}")
+        return None
+    order = _sim_new_order(symbol, side, "LIMIT", qty, price=price)
     logger.info(f"[模拟] 限价单已挂 | {symbol} {side} {qty_str} @ {price_str}")
     return {"orderId": order["orderId"], "status": "NEW"}
 
 
 def _sim_place_stop(symbol: str, side: str, qty_str: str, stop_price_str: str,
                     close_position: bool = False) -> dict | None:
+    stop_price = _finite_float(stop_price_str)
+    if not stop_price or stop_price <= 0:
+        logger.warning(f"[模拟] 止损单失败（触发价无效）| {symbol} {side} @ {stop_price_str}")
+        return None
     order = _sim_new_order(symbol, side, "STOP_MARKET", float(qty_str or 0),
-                           stop_price=float(stop_price_str),
+                           stop_price=stop_price,
                            close_position=close_position)
     logger.info(f"[模拟] 止损单已挂 | {symbol} {side} 触发价 {stop_price_str}")
     return {"orderId": order["orderId"], "status": "NEW"}

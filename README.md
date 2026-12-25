@@ -90,6 +90,8 @@ CHANGELOG.md       # 版本更新记录
 不想把密钥写进代码文件时，可以用环境变量（见 `.env.example`）：
 `BINANCE_API_KEY`、`BINANCE_SECRET_KEY`、`TG_BOT_TOKEN`、`TG_CHAT_ID`、`ENABLE_TG`、`DRY_RUN`、`DRY_RUN_BALANCE`。
 环境变量优先于代码顶部的同名配置，两种方式选其一即可。
+布尔型变量（`ENABLE_TG`、`DRY_RUN`）可用 `1/true/yes/on` 或 `0/false/no/off`；
+`DRY_RUN` 写了无法识别的值时会按模拟模式运行（安全侧），确认实盘请写 `DRY_RUN=0`。
 
 ## 测试
 ```bash
