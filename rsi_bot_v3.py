@@ -46,6 +46,7 @@
 ║   · TG 长消息自动截断到上限内，异常堆栈类长告警不再整条被拒收        ║
 ║   · 凭据脱敏：异常信息进日志/终端/TG 前抹掉 TG token、密钥与签名     ║
 ║   · 环境变量防误读：DRY_RUN=on 等写法正确识别，识别不了按模拟运行   ║
+║   · 布尔开关防误读：代码里写 "false" 字符串启动即报错，不会反着执行  ║
 ║   · 服务器时间同步（启动+每小时，-1021 自动校时重试）                       ║
 ║   · 启动配置校验（密钥/参数不合理直接说清并退出）                           ║
 ║   · 模拟模式 dry-run（DRY_RUN=1：真实行情+模拟成交，签名请求硬拦截）       ║
@@ -694,6 +695,25 @@ def validate_config() -> list[str]:
     """
     problems: list[str] = []
 
+    # 布尔开关写成字符串同样危险：DOGE_ENABLE_TRADE="false" 是非空
+    # 字符串、真值为 True，本意关掉 DOGE 自动交易却会照常下单；
+    # DRY_RUN="false" 则会一直停在模拟模式。开关必须写 True/False
+    # 本身（环境变量写法由 _env_bool 解析，不受此限）。
+    for name, v in (("DRY_RUN", DRY_RUN), ("ENABLE_TG", ENABLE_TG),
+                    ("DOGE_ENABLE_TRADE", DOGE_ENABLE_TRADE)):
+        if not isinstance(v, bool):
+            problems.append(f"{name}={v!r} 必须是布尔值 True/False（不要加引号）")
+
+    # 交易对与接口地址写错时旧版照常启动、每轮请求恒失败：启动即指出
+    for name, v in (("BTC_SYMBOL", BTC_SYMBOL), ("ETH_SYMBOL", ETH_SYMBOL),
+                    ("DOGE_SYMBOL", DOGE_SYMBOL)):
+        if not isinstance(v, str) or not v.strip():
+            problems.append(f"{name}={v!r} 必须是非空交易对字符串（如 BTCUSDT）")
+    if not isinstance(BASE_URL, str) \
+            or not BASE_URL.startswith(("https://", "http://")) \
+            or BASE_URL.endswith("/"):
+        problems.append(f"BASE_URL={BASE_URL!r} 必须是 http(s) 地址且不带尾部斜杠")
+
     # 模拟模式不发签名请求，不需要币安密钥
     if not DRY_RUN and not BINANCE_API_KEY:
         problems.append("BINANCE_API_KEY 未设置（用环境变量或填入代码顶部配置区，见 .env.example）")
@@ -1319,9 +1339,11 @@ def _sim_get_position(symbol: str) -> tuple[float, float, float]:
 def _sim_place_market(symbol: str, side: str, qty_str: str,
                       reduce_only: bool = False) -> dict | None:
     mark = _sim_mark(symbol)
-    qty = float(qty_str)
-    if not mark or qty <= 0:
-        logger.warning(f"[模拟] 市价单失败（无标记价或数量为0）| {symbol} {side} {qty_str}")
+    qty = _finite_float(qty_str)
+    if not mark or qty is None or qty <= 0:
+        # 数量 NaN 时 qty<=0 为 False，旧版会把 NaN 成交进模拟持仓与
+        # 资金、整个模拟账户被毒化；非数字字符串则直接抛错
+        logger.warning(f"[模拟] 市价单失败（无标记价或数量无效）| {symbol} {side} {qty_str}")
         return None
     if reduce_only:
         pos_qty = _sim_positions.get(symbol, {"qty": 0.0})["qty"]
@@ -1352,10 +1374,14 @@ def _sim_place_limit(symbol: str, side: str, qty_str: str, price_str: str) -> di
 def _sim_place_stop(symbol: str, side: str, qty_str: str, stop_price_str: str,
                     close_position: bool = False) -> dict | None:
     stop_price = _finite_float(stop_price_str)
-    if not stop_price or stop_price <= 0:
-        logger.warning(f"[模拟] 止损单失败（触发价无效）| {symbol} {side} @ {stop_price_str}")
+    qty = _finite_float(qty_str) if qty_str else 0.0
+    # closePosition 全仓止损不看数量（可为 0）；其余止损数量必须为正，
+    # 负数/NaN 挂进去触发时算出的成交量毫无意义
+    if not stop_price or stop_price <= 0 or qty is None \
+            or (not close_position and qty <= 0):
+        logger.warning(f"[模拟] 止损单失败（触发价/数量无效）| {symbol} {side} {qty_str} @ {stop_price_str}")
         return None
-    order = _sim_new_order(symbol, side, "STOP_MARKET", float(qty_str or 0),
+    order = _sim_new_order(symbol, side, "STOP_MARKET", qty,
                            stop_price=stop_price,
                            close_position=close_position)
     logger.info(f"[模拟] 止损单已挂 | {symbol} {side} 触发价 {stop_price_str}")
@@ -1465,6 +1491,10 @@ def _protective_order_state(symbol: str, side: str, otype: str,
         return None
     target_price = _finite_float(price_s)
     target_qty = _finite_float(qty_s) if qty_s is not None else None
+    if target_price is None or (qty_s is not None and target_qty is None):
+        # 目标价/量本身无效时绝不能匹配：旧版与缺字段挂单的 None==None
+        # 会误认“保护单已挂出”，重试就此停止、仓位实际没有保护
+        return False
     for o in orders:
         if not isinstance(o, dict):
             continue
@@ -2137,7 +2167,7 @@ def _eth_open(direction: str, rsi: float, is_reversal: bool = False):
         f"触发 RSI：`{rsi:.2f}`\n"
         f"成交价：`{fill_price:.2f}` USDT\n"
         f"数量：`{qty_s}` ETH\n"
-        f"名义：`${qty_f * fill_price:,.0f}`（恒定 $10,000）\n"
+        f"名义：`${qty_f * fill_price:,.0f}`（恒定 ${ETH_TRADE_USDT:,.0f}）\n"
         f"保证金：`${margin_used:,.0f}`（{ETH_LEVERAGE}x 杠杆）\n"
         f"{tp_status}\n"
         f"{sl_status}\n"
@@ -2520,10 +2550,9 @@ def maybe_heartbeat():
         eth_sl_info = "⚠️ 无止损单"
         for o in eth_orders:
             if isinstance(o, dict) and o.get("type") == "STOP_MARKET":
-                try:
-                    eth_sl_info = f"止损 @ `{float(o.get('stopPrice')):.2f}`"
-                except (TypeError, ValueError):
-                    eth_sl_info = "止损单已挂（触发价未知）"
+                sp = _finite_float(o.get('stopPrice'))
+                eth_sl_info = (f"止损 @ `{sp:.2f}`" if sp is not None
+                               else "止损单已挂（触发价未知）")
                 break
     if eth_pos_data is None:
         eth_amt = None
@@ -2547,10 +2576,9 @@ def maybe_heartbeat():
             doge_sl_info = "⚠️ 无止损单"
             for o in doge_orders:
                 if isinstance(o, dict) and o.get("type") == "STOP_MARKET":
-                    try:
-                        doge_sl_info = f"止损 @ `{float(o.get('stopPrice')):.5f}`"
-                    except (TypeError, ValueError):
-                        doge_sl_info = "止损单已挂（触发价未知）"
+                    sp = _finite_float(o.get("stopPrice"))
+                    doge_sl_info = (f"止损 @ `{sp:.5f}`" if sp is not None
+                                    else "止损单已挂（触发价未知）")
                     break
         if doge_pos_data is None:
             doge_pos = "⚠️ 持仓查询失败"
@@ -2717,7 +2745,7 @@ def run():
         f"  止损: 仅提醒参考价 ±{BTC_STOP_LOSS_PCT*100:.0f}%，需人工手动操作\n\n"
         f"*ETH 自动交易*\n"
         f"  15m RSI <{ETH_RSI_OVERSELL} → 做多 | >{ETH_RSI_OVERBUY} → 做空\n"
-        f"  仓位: 恒定 $10,000 | {ETH_LEVERAGE}x杠杆 | 止盈:{ETH_TAKE_PROFIT_PCT*100:.1f}%\n"
+        f"  仓位: 恒定 ${ETH_TRADE_USDT:,.0f} | {ETH_LEVERAGE}x杠杆 | 止盈:{ETH_TAKE_PROFIT_PCT*100:.1f}%\n"
         f"  止损: ATR 动态 STOP_MARKET（{ETH_SL_MIN_PCT*100:.0f}%~{ETH_SL_MAX_PCT*100:.0f}%，标记价触发）\n\n"
         f"{doge_line}"
         f"轮询间隔: {POLL_INTERVAL}s"
